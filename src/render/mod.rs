@@ -66,11 +66,18 @@ pub struct OsFont {
     raster: Box<dyn TextRasterizer>,
     /// (box width, box height, digit count, px); px 0 means use the bitmap font.
     fits: Vec<(u32, u32, usize, u32)>,
+    /// Largest em height in an icon, as a fraction of the icon's size.
+    max_em: f32,
 }
 
 impl OsFont {
     pub fn new(raster: Box<dyn TextRasterizer>) -> OsFont {
-        OsFont { raster, fits: Vec::new() }
+        OsFont { raster, fits: Vec::new(), max_em: f32::INFINITY }
+    }
+
+    /// Limits icon numbers to an em height of `max_em` times the icon's size.
+    pub fn with_max_em(self, max_em: f32) -> OsFont {
+        OsFont { max_em, ..self }
     }
 
     /// Largest px at which every `digits`-digit number fits in `max_w` x `max_h`.
@@ -257,12 +264,12 @@ fn number_cells(value: Option<i32>, condense: bool) -> u32 {
 }
 
 /// Square icon showing the temperature number (`--` for no value) in the given style.
-/// The number uses the OS font when there is one, else the bitmap font; `--` is always bitmap.
+/// Uses the OS font when there is one, else the bitmap font.
 pub fn render_value(value: Option<i32>, size: u32, font: Option<&mut OsFont>, style: TextStyle) -> Canvas {
     let mut m = Mask::new(size, size);
     // Without an outline the text may use the whole icon.
     let room = if style.outline { size.saturating_sub(2) } else { size };
-    if let Some(t) = font.and_then(|f| os_number(f, value, room)) {
+    if let Some(t) = font.and_then(|f| os_number(f, value, size, room)) {
         m.draw(&t, (size as i32 - t.w as i32) / 2, (size as i32 - t.h as i32) / 2);
     } else {
         // Largest scale whose digit block (11 x 7 cells plus the 1-px outline) fits.
@@ -275,12 +282,20 @@ pub fn render_value(value: Option<i32>, size: u32, font: Option<&mut OsFont>, st
     m.into_canvas(style)
 }
 
-/// The number in the OS font, at the largest size where every value with as many digits
-/// fits a `room` x `room` square.
-fn os_number(f: &mut OsFont, value: Option<i32>, room: u32) -> Option<AlphaMask> {
-    let text = value?.clamp(0, 999).to_string();
+fn number_text(value: Option<i32>) -> String {
+    match value {
+        Some(v) => v.clamp(0, 999).to_string(),
+        None => "--".to_string(),
+    }
+}
+
+/// The number (`--` for no value) in the OS font, at the largest size, up to the font's limit for
+/// a `size` px icon, where every value with as many digits fits a `room` x `room` square.
+fn os_number(f: &mut OsFont, value: Option<i32>, size: u32, room: u32) -> Option<AlphaMask> {
+    let text = number_text(value);
     // One digit uses the two-digit size, so the number doesn't jump in size.
     let px = f.fit(text.len().max(2), room, room)?;
+    let px = px.min((f.max_em * size as f32).round() as u32).max(1);
     f.raster.rasterize(&text, px)
 }
 
@@ -317,11 +332,7 @@ pub fn render_glyph(kind: Kind, size: u32) -> Canvas {
 
 /// The strip's `54` (`--` without a value) in the OS font at `px`.
 fn os_label(f: &mut OsFont, value: Option<i32>, px: u32) -> Option<AlphaMask> {
-    let text = match value {
-        Some(v) => v.clamp(0, 999).to_string(),
-        None => "--".to_string(),
-    };
-    f.raster.rasterize(&text, px)
+    f.raster.rasterize(&number_text(value), px)
 }
 
 /// A taskbar-text strip and where each sensor's segment lies in it.

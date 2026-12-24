@@ -9,7 +9,16 @@ use std::time::SystemTime;
 
 use libloading::Library;
 
-use crate::render::{AlphaMask, OsFont, TextRasterizer, TextStyle, OUTLINED};
+use crate::render::{AlphaMask, OsFont, TextRasterizer, TextStyle};
+
+/// Em height of the numbers as a fraction of the icon size: 13 px in the default panel's 22 px
+/// icons, like the time in Plasma's digital clock. That follows the panel's height rather than
+/// the desktop font's size, as icons do.
+const MAX_EM: f32 = 13.0 / 22.0;
+
+/// How much thicker strokes are drawn than the font's own, in 1/64 px: Plasma's text renderer
+/// thickens the clock's by about this much (measured on Plasma 6.8).
+const EMBOLDEN: c_long = 11;
 
 /// The number font and text style from the desktop's settings, reloaded when they change.
 pub struct DesktopText {
@@ -18,8 +27,8 @@ pub struct DesktopText {
     files: Vec<(PathBuf, Option<SystemTime>)>,
     /// How many of `files` are `kdeglobals` files.
     globals: usize,
-    /// The family `font` was built for.
-    family: Option<String>,
+    /// The settings `font` was built for.
+    spec: Option<FontSpec>,
     pub font: Option<OsFont>,
     pub style: TextStyle,
 }
@@ -35,9 +44,9 @@ impl DesktopText {
         let mut t = DesktopText {
             files,
             globals,
-            family: None,
+            spec: None,
             font: None,
-            style: OUTLINED,
+            style: text_style(&[]),
         };
         t.stamp();
         t.reload();
@@ -76,16 +85,22 @@ impl DesktopText {
         let (globals, plasmarc) = (read(globals), read(plasmarc));
         let globals: Vec<&str> = globals.iter().map(String::as_str).collect();
         let plasmarc: Vec<&str> = plasmarc.iter().map(String::as_str).collect();
-        self.style = text_style(&globals, &plasmarc);
-        let family = font_family(&globals).unwrap_or("sans-serif");
-        if self.family.as_deref() != Some(family) {
+        // A Plasma style with its own `colors` file uses only that; any other follows the
+        // colour scheme.
+        let colors = theme_colors(&plasmarc);
+        self.style = match &colors {
+            Some(c) => text_style(&[c]),
+            None => text_style(&globals),
+        };
+        let spec = font_spec(&globals);
+        if self.spec.as_ref() != Some(&spec) {
             // Drop the old face before resolving the new one, so the two are never mapped
             // together.
             self.font = None;
-            self.font = FtText::new(family).map(|t| OsFont::new(Box::new(t)));
+            self.font = FtText::new(&spec).map(|t| OsFont::new(Box::new(t)).with_max_em(MAX_EM));
             // Remembered only once it loads, so a failed lookup is tried again on the next
             // change to either file.
-            self.family = self.font.as_ref().map(|_| family.to_owned());
+            self.spec = self.font.as_ref().map(|_| spec);
         }
     }
 }
@@ -98,13 +113,36 @@ fn modified(path: &Path) -> Option<SystemTime> {
 /// (else `$HOME/.config`), then each of `$XDG_CONFIG_DIRS` (default `/etc/xdg`). Plasma's
 /// session prepends its look-and-feel defaults to the latter.
 fn config_files(name: &str) -> Vec<PathBuf> {
+    search_dirs("XDG_CONFIG_HOME", ".config", "XDG_CONFIG_DIRS", "/etc/xdg")
+        .map(|d| d.join(name))
+        .collect()
+}
+
+/// An XDG search path: `$home_var` (else `$HOME/home_default`), then each of `$dirs_var`
+/// (else of `dirs_default`).
+fn search_dirs(
+    home_var: &str,
+    home_default: &str,
+    dirs_var: &str,
+    dirs_default: &str,
+) -> impl Iterator<Item = PathBuf> {
     let var = |k| std::env::var_os(k).filter(|v| !v.is_empty());
-    let home = var("XDG_CONFIG_HOME")
+    let home = var(home_var)
         .map(PathBuf::from)
-        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".config")));
-    let dirs = var("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into());
-    let dirs = std::env::split_paths(&dirs).filter(|d| !d.as_os_str().is_empty());
-    home.into_iter().chain(dirs).map(|d| d.join(name)).collect()
+        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(home_default)));
+    let dirs = var(dirs_var).unwrap_or_else(|| dirs_default.into());
+    let dirs: Vec<_> = std::env::split_paths(&dirs)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    home.into_iter().chain(dirs)
+}
+
+/// The `colors` file of the selected Plasma style; None if the style has none.
+fn theme_colors(plasmarc: &[&str]) -> Option<String> {
+    let name = cascade_value(plasmarc, "Theme", "name").unwrap_or("default");
+    let file = Path::new("plasma/desktoptheme").join(name).join("colors");
+    search_dirs("XDG_DATA_HOME", ".local/share", "XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+        .find_map(|d| std::fs::read_to_string(d.join(&file)).ok())
 }
 
 /// The last value of `key` in `[group]` of a KDE config file, trimmed and unquoted. Group and
@@ -130,27 +168,53 @@ fn cascade_value<'a>(files: &[&'a str], group: &str, key: &str) -> Option<&'a st
     files.iter().find_map(|text| ini_value(text, group, key))
 }
 
-/// The family of KDE's general font: the text before the first comma of a Qt font string
-/// such as `Noto Sans,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1`.
-fn font_family<'a>(kdeglobals: &[&'a str]) -> Option<&'a str> {
-    let font = cascade_value(kdeglobals, "General", "font")?;
-    let family = font.split(',').next()?.trim().trim_matches('"').trim();
-    (!family.is_empty()).then_some(family)
+/// The parts of KDE's general font that pick a font file.
+#[derive(Debug, PartialEq)]
+struct FontSpec {
+    family: String,
+    /// OpenType weight, 100 to 900.
+    weight: c_int,
+    italic: bool,
 }
 
-/// Plain text in the colour scheme's window text colour when the panel uses Plasma's default
-/// theme (Breeze), which follows the colour scheme; otherwise white with an outline, which
-/// reads on any panel. With no colour set anywhere it is Breeze's own default, 35,38,41, which
-/// is what Plasma draws in that case.
-fn text_style(kdeglobals: &[&str], plasmarc: &[&str]) -> TextStyle {
-    match cascade_value(plasmarc, "Theme", "name") {
-        None | Some("default") => TextStyle {
-            fill: cascade_value(kdeglobals, "Colors:Window", "ForegroundNormal")
-                .and_then(rgb)
-                .unwrap_or(0x23_2629),
-            outline: false,
+/// KDE's general font, a Qt font string such as
+/// `Noto Sans,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1`: family, sizes, style hint, weight, style.
+/// Sans-serif at regular weight when unset.
+fn font_spec(kdeglobals: &[&str]) -> FontSpec {
+    let font = cascade_value(kdeglobals, "General", "font").unwrap_or("");
+    let fields: Vec<&str> = font.split(',').map(|f| f.trim().trim_matches('"').trim()).collect();
+    let number = |i: usize| fields.get(i).and_then(|f| f.parse::<c_int>().ok());
+    let weight = match number(4) {
+        // Strings of 16 fields and more are Qt 6's; Qt 5's weights run from 0 to 99.
+        Some(w) if fields.len() >= 16 => w.clamp(100, 900),
+        Some(w) => match w {
+            ..=6 => 100,
+            7..=18 => 200,
+            19..=37 => 300,
+            38..=53 => 400,
+            54..=60 => 500,
+            61..=69 => 600,
+            70..=78 => 700,
+            79..=84 => 800,
+            _ => 900,
         },
-        Some(_) => OUTLINED,
+        None => 400,
+    };
+    FontSpec {
+        family: if fields[0].is_empty() { "sans-serif" } else { fields[0] }.to_owned(),
+        weight,
+        italic: number(5).is_some_and(|s| s != 0),
+    }
+}
+
+/// Plain text in the window text colour of `colors`, as Plasma draws panel text. With no colour
+/// set anywhere it is Breeze's own default, 35,38,41, which is what Plasma draws in that case.
+fn text_style(colors: &[&str]) -> TextStyle {
+    TextStyle {
+        fill: cascade_value(colors, "Colors:Window", "ForegroundNormal")
+            .and_then(rgb)
+            .unwrap_or(0x23_2629),
+        outline: false,
     }
 }
 
@@ -227,7 +291,19 @@ struct FaceRec {
     glyph: *mut GlyphSlotRec,
 }
 
-/// `FT_GlyphSlotRec`, freetype/freetype.h, up to `bitmap_top`.
+/// `FT_Outline`, freetype/ftimage.h.
+#[repr(C)]
+#[allow(dead_code)]
+struct Outline {
+    n_contours: c_short,
+    n_points: c_short,
+    points: *mut c_void,
+    tags: *mut c_void,
+    contours: *mut c_void,
+    flags: c_int,
+}
+
+/// `FT_GlyphSlotRec`, freetype/freetype.h, up to `outline`.
 #[repr(C)]
 #[allow(dead_code)]
 struct GlyphSlotRec {
@@ -246,18 +322,26 @@ struct GlyphSlotRec {
     bitmap: Bitmap,
     bitmap_left: c_int,
     bitmap_top: c_int,
+    outline: Outline,
 }
 
 type FtLibrary = *mut c_void;
 type FtFace = *mut FaceRec;
 type SetPixelSizesFn = unsafe extern "C" fn(FtFace, c_uint, c_uint) -> c_int;
+type SetTransformFn = unsafe extern "C" fn(FtFace, *mut c_void, *mut Vector);
 type LoadCharFn = unsafe extern "C" fn(FtFace, c_ulong, i32) -> c_int;
+type EmboldenFn = unsafe extern "C" fn(*mut Outline, c_long) -> c_int;
+type RenderGlyphFn = unsafe extern "C" fn(*mut GlyphSlotRec, c_uint) -> c_int;
 type DoneFaceFn = unsafe extern "C" fn(FtFace) -> c_int;
 type DoneFreeTypeFn = unsafe extern "C" fn(FtLibrary) -> c_int;
 
-/// `FT_LOAD_RENDER | FT_LOAD_NO_BITMAP`: outlines rendered with grayscale anti-aliasing,
-/// never a font's embedded 1-bit bitmaps.
-const LOAD_FLAGS: i32 = 1 << 2 | 1 << 3;
+/// `FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING`: outlines, never a font's embedded 1-bit bitmaps,
+/// in their true shape and spacing, as Plasma's clock draws them.
+const LOAD_FLAGS: i32 = 1 << 3 | 1 << 1;
+/// `FT_RENDER_MODE_NORMAL`: grayscale anti-aliasing.
+const RENDER_NORMAL: c_uint = 0;
+/// `FT_GLYPH_FORMAT_OUTLINE`.
+const FORMAT_OUTLINE: c_uint = u32::from_be_bytes(*b"outl");
 const PIXEL_MODE_GRAY: u8 = 2;
 
 /// The function `name` (NUL-terminated) from `lib`.
@@ -271,7 +355,10 @@ unsafe fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Option<T> {
 /// Draws text in one font face with FreeType. Lives on the thread that made it.
 pub struct FtText {
     set_pixel_sizes: SetPixelSizesFn,
+    set_transform: SetTransformFn,
     load_char: LoadCharFn,
+    embolden: EmboldenFn,
+    render_glyph: RenderGlyphFn,
     done_face: DoneFaceFn,
     done_freetype: DoneFreeTypeFn,
     library: FtLibrary,
@@ -283,15 +370,14 @@ pub struct FtText {
 }
 
 impl FtText {
-    /// The face fontconfig picks for `family`; None if FreeType, fontconfig or the font is
+    /// The face fontconfig picks for `spec`; None if FreeType, fontconfig or the font is
     /// unavailable.
-    pub fn new(family: &str) -> Option<FtText> {
-        let family = CString::new(family).ok()?;
+    fn new(spec: &FontSpec) -> Option<FtText> {
         // SAFETY: loads the system's FreeType by soname; its initialisers are trusted as part
         // of the OS. Loaded first, so it stays loaded while fontconfig, which uses it, comes
         // and goes.
         let ft = unsafe { Library::new("libfreetype.so.6").ok()? };
-        let (file, index) = font_file(&family)?;
+        let (file, index) = font_file(spec)?;
         // SAFETY: each signature matches freetype.h. A face that fails to open leaves nothing
         // behind but the library, which is released.
         unsafe {
@@ -304,7 +390,10 @@ impl FtText {
                 *mut FtFace,
             ) -> c_int = sym(&ft, b"FT_New_Face\0")?;
             let set_pixel_sizes: SetPixelSizesFn = sym(&ft, b"FT_Set_Pixel_Sizes\0")?;
+            let set_transform: SetTransformFn = sym(&ft, b"FT_Set_Transform\0")?;
             let load_char: LoadCharFn = sym(&ft, b"FT_Load_Char\0")?;
+            let embolden: EmboldenFn = sym(&ft, b"FT_Outline_Embolden\0")?;
+            let render_glyph: RenderGlyphFn = sym(&ft, b"FT_Render_Glyph\0")?;
             let done_face: DoneFaceFn = sym(&ft, b"FT_Done_Face\0")?;
             let done_freetype: DoneFreeTypeFn = sym(&ft, b"FT_Done_FreeType\0")?;
             let mut library = null_mut();
@@ -318,7 +407,10 @@ impl FtText {
             }
             Some(FtText {
                 set_pixel_sizes,
+                set_transform,
                 load_char,
+                embolden,
+                render_glyph,
                 done_face,
                 done_freetype,
                 library,
@@ -330,15 +422,17 @@ impl FtText {
     }
 }
 
-/// The file and face index fontconfig picks for `family`, as it would for any app asking for
-/// that family at regular weight. Fontconfig is released entirely afterwards (`FcFini`, then
+/// The file and face index fontconfig picks for `spec`, as it would for any app asking for
+/// that font. Fontconfig is released entirely afterwards (`FcFini`, then
 /// unloaded), which is safe only because nothing else in this process uses it (neither ksni
 /// nor FreeType), no other thread calls it meanwhile (only the main loop does), and every
 /// pattern and configuration is destroyed first. Otherwise the font caches it maps would stay
 /// resident.
-fn font_file(family: &CStr) -> Option<(CString, c_long)> {
+fn font_file(spec: &FontSpec) -> Option<(CString, c_long)> {
     const MATCH_PATTERN: c_int = 0; // FcMatchPattern
     const RESULT_MATCH: c_int = 0; // FcResultMatch
+    const SLANT_ITALIC: c_int = 100; // FC_SLANT_ITALIC
+    let family = CString::new(spec.family.as_str()).ok()?;
 
     // SAFETY: loads the system's fontconfig by soname; its initialisers are trusted as part
     // of the OS. Each signature matches fontconfig.h. Every pattern and the configuration
@@ -354,6 +448,10 @@ fn font_file(family: &CStr) -> Option<(CString, c_long)> {
         let destroy: unsafe extern "C" fn(*mut c_void) = sym(fc, b"FcPatternDestroy\0")?;
         let add_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int =
             sym(fc, b"FcPatternAddString\0")?;
+        let add_integer: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int =
+            sym(fc, b"FcPatternAddInteger\0")?;
+        let fc_weight: unsafe extern "C" fn(c_int) -> c_int =
+            sym(fc, b"FcWeightFromOpenType\0")?;
         let substitute: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int =
             sym(fc, b"FcConfigSubstitute\0")?;
         let default_substitute: unsafe extern "C" fn(*mut c_void) =
@@ -381,7 +479,10 @@ fn font_file(family: &CStr) -> Option<(CString, c_long)> {
         let mut found = None;
         let pattern = create();
         if !pattern.is_null() {
-            if add_string(pattern, c"family".as_ptr(), family.as_ptr()) != 0 {
+            if add_string(pattern, c"family".as_ptr(), family.as_ptr()) != 0
+                && add_integer(pattern, c"weight".as_ptr(), fc_weight(spec.weight)) != 0
+                && (!spec.italic || add_integer(pattern, c"slant".as_ptr(), SLANT_ITALIC) != 0)
+            {
                 substitute(config, pattern, MATCH_PATTERN);
                 default_substitute(pattern);
                 let mut result = 0;
@@ -428,13 +529,23 @@ impl TextRasterizer for FtText {
         let baseline = 2 * px as i32;
         let mut pen = (px as c_long) << 6; // 26.6 fixed point
         for c in text.chars() {
-            // SAFETY: `face` is live, and after a successful load its glyph slot holds the
-            // rendered glyph until the next load.
+            // The pen's fraction of a pixel, which the glyph is shifted by before it is drawn.
+            let mut shift = Vector { x: pen & 63, y: 0 };
+            // SAFETY: `face` is live and FreeType copies `shift`; after a successful load its
+            // glyph slot holds the outline, then the rendered glyph, until the next load.
             let slot = unsafe {
+                (self.set_transform)(self.face, null_mut(), &mut shift);
                 if (self.load_char)(self.face, c_ulong::from(c), LOAD_FLAGS) != 0 {
                     return None;
                 }
-                &*(*self.face).glyph
+                let slot = (*self.face).glyph;
+                if (*slot).format != FORMAT_OUTLINE
+                    || (self.embolden)(&mut (*slot).outline, EMBOLDEN) != 0
+                    || (self.render_glyph)(slot, RENDER_NORMAL) != 0
+                {
+                    return None;
+                }
+                &*slot
             };
             let b = &slot.bitmap;
             if b.rows > 0 && b.width > 0 {
@@ -486,35 +597,47 @@ impl Drop for FtText {
 mod tests {
     use super::*;
 
+    fn spec(family: &str, weight: c_int, italic: bool) -> FontSpec {
+        FontSpec { family: family.into(), weight, italic }
+    }
+
     #[test]
-    fn reads_font_family_and_text_colour() {
+    fn reads_font_and_text_colour() {
         let normal = "[General]\nfont=Noto Sans,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1\n\n\
                       [Colors:Window]\nForegroundNormal=35,38,41\n";
         let plain = |fill| TextStyle {
             fill,
             outline: false,
         };
-        assert_eq!(font_family(&[normal]), Some("Noto Sans"));
-        assert!(text_style(&[normal], &[]) == plain(0x23_2629));
-        // A Plasma theme other than the default doesn't follow the colour scheme.
-        assert!(text_style(&[normal], &["[Theme]\nname=breeze-twilight\n"]) == OUTLINED);
-        assert!(text_style(&[normal], &["[Theme]\nname=default\n"]) == plain(0x23_2629));
+        assert_eq!(font_spec(&[normal]), spec("Noto Sans", 400, false));
+        assert!(text_style(&[normal]) == plain(0x23_2629));
 
         // The keys only appear elsewhere: the font defaults, and the colour is Breeze's own.
         let missing = "[General]\nfixed=Hack,10\n[Colors:View]\nForegroundNormal=1,2,3\n";
-        assert_eq!(font_family(&[missing]), None);
-        assert!(text_style(&[missing], &[]) == plain(0x23_2629));
+        assert_eq!(font_spec(&[missing]), spec("sans-serif", 400, false));
+        assert!(text_style(&[missing]) == plain(0x23_2629));
 
         let odd = "[General]\r\n  font = \"DejaVu Serif , 11\"\r\n\
                    [Colors:Window]\r\nForegroundNormal = 252, 252, 252\r\n";
-        assert_eq!(font_family(&[odd]), Some("DejaVu Serif"));
-        assert!(text_style(&[odd], &[]) == plain(0xFC_FCFC));
+        assert_eq!(font_spec(&[odd]), spec("DejaVu Serif", 400, false));
+        assert!(text_style(&[odd]) == plain(0xFC_FCFC));
 
         // Cascade: the first file with the key wins; a file lacking it defers to the next.
         let system =
             "[General][$i]\nfont[$i]=Cantarell,11\n[Colors:Window]\nForegroundNormal=1,2,3\n";
-        assert_eq!(font_family(&[missing, system]), Some("Cantarell"));
-        assert_eq!(font_family(&[normal, system]), Some("Noto Sans"));
-        assert!(text_style(&[missing, system], &[]) == plain(0x01_0203));
+        assert_eq!(font_spec(&[missing, system]).family, "Cantarell");
+        assert_eq!(font_spec(&[normal, system]).family, "Noto Sans");
+        assert!(text_style(&[missing, system]) == plain(0x01_0203));
+    }
+
+    #[test]
+    fn reads_font_weight_and_italic() {
+        // Qt 6, with and without a style name, then Qt 5's own weight scale.
+        let qt6 = "[General]\nfont=IBM Plex Sans,10,-1,5,500,0,0,0,0,0,0,0,0,0,0,1,Medium,0,0\n";
+        assert_eq!(font_spec(&[qt6]), spec("IBM Plex Sans", 500, false));
+        let italic = "[General]\nfont=Noto Sans,10,-1,5,700,1,0,0,0,0,0,0,0,0,0,1\n";
+        assert_eq!(font_spec(&[italic]), spec("Noto Sans", 700, true));
+        let qt5 = "[General]\nfont=Noto Sans,10,-1,5,75,0,0,0,0,0,Bold\n";
+        assert_eq!(font_spec(&[qt5]), spec("Noto Sans", 700, false));
     }
 }
