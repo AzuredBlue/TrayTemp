@@ -23,15 +23,18 @@ pub enum Action {
 pub struct Prefs {
     pub cpu: bool,
     pub gpu: bool,
+    /// Whether this computer has a GPU sensor.
+    pub gpu_found: bool,
     pub interval_s: u32,
     pub autostart: bool,
 }
 
 impl Prefs {
-    pub fn from_settings(s: &Settings) -> Prefs {
+    pub fn new(s: &Settings, gpu_found: bool) -> Prefs {
         Prefs {
             cpu: s.cpu_enabled,
             gpu: s.gpu_enabled,
+            gpu_found,
             interval_s: s.interval_s,
             autostart: s.autostart,
         }
@@ -95,8 +98,10 @@ impl Tray for SensorTray {
         format!("TrayTemp {}", self.kind.label())
     }
 
+    /// Plasma orders its tray by category and lets nobody move an icon: `Hardware` is the far
+    /// right, past the network and volume, and `ApplicationStatus` the left, with other apps.
     fn category(&self) -> Category {
-        Category::Hardware
+        Category::ApplicationStatus
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
@@ -129,8 +134,13 @@ impl Tray for SensorTray {
             }
             .into(),
             CheckmarkItem {
-                label: "Show GPU temperature".into(),
-                enabled: !(only_one && p.gpu),
+                label: if p.gpu_found {
+                    "Show GPU temperature"
+                } else {
+                    "Show GPU temperature (no sensor found)"
+                }
+                .into(),
+                enabled: p.gpu_found && !(only_one && p.gpu),
                 checked: p.gpu,
                 activate: Box::new(move |_| send(&gpu_tx, Action::ToggleGpu)),
                 ..Default::default()

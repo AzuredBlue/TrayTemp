@@ -17,6 +17,11 @@ use tray::{Action, Prefs, SensorTray};
 
 type Trays = [Option<Handle<SensorTray>>; 2];
 
+/// Set when this computer has no GPU sensor: the GPU icon is then off and can't be turned on.
+/// Holds the user's own `gpu_enabled`, which is what gets saved, so the icon is back once there
+/// is a sensor.
+type NoGpu = Option<bool>;
+
 const KINDS: [Kind; 2] = [Kind::Cpu, Kind::Gpu];
 
 fn spawn_tray(
@@ -24,13 +29,14 @@ fn spawn_tray(
     text: &mut DesktopText,
     k: Kind,
     tx: &Sender<Action>,
+    no_gpu: NoGpu,
 ) -> Result<Handle<SensorTray>, ksni::Error> {
     let mut tray = SensorTray {
         kind: k,
         icons: tray::icons(app.shown(k), text.font.as_mut(), text.style),
         tip_title: String::new(),
         tip_desc: String::new(),
-        prefs: Prefs::from_settings(&app.settings),
+        prefs: Prefs::new(&app.settings, no_gpu.is_none()),
         tx: tx.clone(),
     };
     tray.set_tip(app.tooltip(k));
@@ -56,8 +62,8 @@ fn apply_changes(app: &App, trays: &Trays, text: &mut DesktopText, changes: Chan
     }
 }
 
-fn sync_prefs(app: &App, trays: &Trays) {
-    let prefs = Prefs::from_settings(&app.settings);
+fn sync_prefs(app: &App, trays: &Trays, no_gpu: NoGpu) {
+    let prefs = Prefs::new(&app.settings, no_gpu.is_none());
     for h in trays.iter().flatten() {
         h.update(|t| t.prefs = prefs);
     }
@@ -70,12 +76,13 @@ fn sync_tray(
     text: &mut DesktopText,
     k: Kind,
     tx: &Sender<Action>,
+    no_gpu: NoGpu,
 ) {
     let i = k.index();
     if app.enabled(k) && trays[i].is_none() {
         app.set_sensor(k, open_sensor(k));
         let changes = app.tick();
-        match spawn_tray(app, text, k, tx) {
+        match spawn_tray(app, text, k, tx, no_gpu) {
             Ok(h) => trays[i] = Some(h),
             Err(e) => {
                 eprintln!("traytemp: cannot show the {} tray icon: {e}", k.label());
@@ -95,7 +102,11 @@ fn sync_tray(
     }
 }
 
-fn save(settings: &Settings) {
+fn save(settings: &Settings, no_gpu: NoGpu) {
+    let settings = Settings {
+        gpu_enabled: no_gpu.unwrap_or(settings.gpu_enabled),
+        ..settings.clone()
+    };
     if let Err(e) = settings.save() {
         eprintln!("traytemp: cannot save settings: {e}");
     }
@@ -108,19 +119,20 @@ fn handle_action(
     text: &mut DesktopText,
     tx: &Sender<Action>,
     action: Action,
+    no_gpu: NoGpu,
 ) -> bool {
     match action {
         Action::Exit => return false,
         Action::ToggleCpu => {
             if !app.settings.cpu_enabled || app.settings.gpu_enabled {
                 app.settings.cpu_enabled = !app.settings.cpu_enabled;
-                sync_tray(app, trays, text, Kind::Cpu, tx);
+                sync_tray(app, trays, text, Kind::Cpu, tx, no_gpu);
             }
         }
         Action::ToggleGpu => {
-            if !app.settings.gpu_enabled || app.settings.cpu_enabled {
+            if no_gpu.is_none() && (!app.settings.gpu_enabled || app.settings.cpu_enabled) {
                 app.settings.gpu_enabled = !app.settings.gpu_enabled;
-                sync_tray(app, trays, text, Kind::Gpu, tx);
+                sync_tray(app, trays, text, Kind::Gpu, tx, no_gpu);
             }
         }
         Action::SetInterval(s) => app.settings.interval_s = s,
@@ -132,8 +144,8 @@ fn handle_action(
             }
         }
     }
-    save(&app.settings);
-    sync_prefs(app, trays);
+    save(&app.settings, no_gpu);
+    sync_prefs(app, trays, no_gpu);
     true
 }
 
@@ -175,9 +187,17 @@ pub fn run() {
     let Ok(_instance) = claim_single_instance() else {
         return;
     };
-    let settings = Settings::load();
+    let mut settings = Settings::load();
+    // Opened even when the GPU is off, to learn whether it can be turned on.
+    let gpu = open_sensor(Kind::Gpu);
+    let no_gpu = gpu.is_none().then_some(settings.gpu_enabled);
+    if no_gpu.is_some() {
+        settings.gpu_enabled = false;
+        // One icon must stay, as it holds the menu.
+        settings.cpu_enabled = true;
+    }
+    let gpu = gpu.filter(|_| settings.gpu_enabled);
     let cpu = settings.cpu_enabled.then(|| open_sensor(Kind::Cpu)).flatten();
-    let gpu = settings.gpu_enabled.then(|| open_sensor(Kind::Gpu)).flatten();
     let mut app = App::new(settings, cpu, gpu);
     let mut text = DesktopText::load();
     let (tx, rx) = channel();
@@ -186,7 +206,7 @@ pub fn run() {
     app.tick();
     for k in KINDS {
         if app.enabled(k) {
-            match spawn_tray(&app, &mut text, k, &tx) {
+            match spawn_tray(&app, &mut text, k, &tx, no_gpu) {
                 Ok(h) => trays[k.index()] = Some(h),
                 Err(e) => {
                     eprintln!("traytemp: cannot create the {} tray icon: {e}", k.label());
@@ -205,7 +225,7 @@ pub fn run() {
         let wait = (last_tick + interval).saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
             Ok(action) => {
-                if !handle_action(&mut app, &mut trays, &mut text, &tx, action) {
+                if !handle_action(&mut app, &mut trays, &mut text, &tx, action, no_gpu) {
                     break;
                 }
             }

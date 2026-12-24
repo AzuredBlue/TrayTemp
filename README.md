@@ -63,7 +63,7 @@ GPU temperature needs neither the driver nor administrator rights.
 
 ## KDE notes
 
-TrayTemp uses a StatusNotifierItem tray icon and follows the desktop font and colours. Only icon mode is available; the taskbar text mode is Windows-only.
+TrayTemp uses a StatusNotifierItem tray icon and follows the desktop font and colours. Only icon mode is available; the taskbar text mode is Windows-only. Plasma orders tray icons itself and has no way to move one; TrayTemp's sit on the left, with other applications. Without a GPU temperature sensor (most Intel integrated graphics have none), the GPU icon stays hidden.
 
 ## Building
 
