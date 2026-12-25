@@ -98,6 +98,15 @@ impl App {
         self.sensors[k.index()] = s;
         self.shown[k.index()] = None;
     }
+
+    /// Starts the statistics over, for a sensor of other hardware.
+    #[cfg(target_os = "linux")]
+    pub fn reset_stats(&mut self, k: Kind) {
+        let i = k.index();
+        self.stats[i] = Stats::default();
+        self.summaries[i] = None;
+        self.tips[i] = tooltip(k, None);
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +168,17 @@ mod tests {
         let c = a.tick();
         assert_eq!(a.shown(Kind::Gpu), Some(45));
         assert!(!c.value[1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_card_starts_the_statistics_over() {
+        let mut a = app(vec![], vec![Reading::Temp(80.0)]);
+        a.tick();
+        a.set_sensor(Kind::Gpu, Some(fake(vec![Reading::Temp(40.0)]).0));
+        a.reset_stats(Kind::Gpu);
+        a.tick();
+        assert_eq!(a.tooltip(Kind::Gpu), "GPU: 40°C\nMin: 40°C\nMax: 40°C\nAvg: 40°C");
     }
 
     #[test]

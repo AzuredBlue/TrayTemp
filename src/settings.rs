@@ -12,6 +12,8 @@ pub struct Settings {
     pub display_mode: DisplayMode,
     pub cpu_enabled: bool,
     pub gpu_enabled: bool,
+    /// Linux: read the NVIDIA card rather than the other one, on a computer with both.
+    pub gpu_nvidia: bool,
     pub interval_s: u32,
     pub autostart: bool,
     pub all_taskbars: bool,
@@ -24,6 +26,7 @@ impl Default for Settings {
             display_mode: DisplayMode::TrayIcons,
             cpu_enabled: true,
             gpu_enabled: true,
+            gpu_nvidia: false,
             interval_s: 2,
             autostart: false,
             all_taskbars: true,
@@ -83,6 +86,7 @@ impl Settings {
                 },
                 "cpu_enabled" => s.cpu_enabled = parse_bool(value).unwrap_or(true),
                 "gpu_enabled" => s.gpu_enabled = parse_bool(value).unwrap_or(true),
+                "gpu_nvidia" => s.gpu_nvidia = parse_bool(value).unwrap_or(false),
                 "interval_s" => {
                     s.interval_s = value
                         .parse::<u32>()
@@ -114,6 +118,7 @@ impl Settings {
             "display_mode={}
 cpu_enabled={}
 gpu_enabled={}
+gpu_nvidia={}
 interval_s={}
 autostart={}
 all_taskbars={}
@@ -122,6 +127,7 @@ pawnio_installed_by_traytemp={}
             mode,
             self.cpu_enabled,
             self.gpu_enabled,
+            self.gpu_nvidia,
             self.interval_s,
             self.autostart,
             self.all_taskbars,
@@ -185,6 +191,7 @@ mod tests {
             display_mode: DisplayMode::TaskbarText,
             cpu_enabled: false,
             gpu_enabled: true,
+            gpu_nvidia: true,
             interval_s: 5,
             autostart: true,
             all_taskbars: false,

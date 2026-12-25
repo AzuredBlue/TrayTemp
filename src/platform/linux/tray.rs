@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::mpsc::Sender;
 
 use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu};
@@ -5,7 +6,7 @@ use ksni::{Category, Icon, MenuItem, ToolTip, Tray};
 
 use super::autostart::autostart;
 use crate::render::{render_value, Canvas, OsFont, TextStyle};
-use crate::sensor::Kind;
+use crate::sensor::{hwmon, Kind};
 use crate::settings::Settings;
 
 pub const INTERVALS: [u32; 4] = [1, 2, 5, 10];
@@ -14,6 +15,8 @@ pub const INTERVALS: [u32; 4] = [1, 2, 5, 10];
 pub enum Action {
     ToggleCpu,
     ToggleGpu,
+    /// Whether to read the NVIDIA card rather than the other one.
+    SetGpu(bool),
     SetInterval(u32),
     ToggleAutostart,
     Exit,
@@ -26,6 +29,9 @@ pub struct Prefs {
     pub gpu: bool,
     /// Whether this computer has a GPU sensor.
     pub gpu_found: bool,
+    /// The maker of the card that is not NVIDIA's, when there is a choice between the two.
+    pub other_gpu: Option<&'static str>,
+    pub gpu_nvidia: bool,
     pub interval_s: u32,
     pub autostart: bool,
 }
@@ -36,6 +42,8 @@ impl Prefs {
             cpu: s.cpu_enabled,
             gpu: s.gpu_enabled,
             gpu_found,
+            other_gpu: hwmon::gpu_beside_nvidia(Path::new("/sys")),
+            gpu_nvidia: s.gpu_nvidia,
             interval_s: s.interval_s,
             autostart: autostart(),
         }
@@ -136,7 +144,7 @@ impl Tray for SensorTray {
         let radio_tx = self.tx.clone();
         let autostart_tx = self.tx.clone();
         let exit_tx = self.tx.clone();
-        vec![
+        let mut items = vec![
             CheckmarkItem {
                 label: "Show CPU temperature".into(),
                 enabled: !(only_one && p.cpu),
@@ -197,6 +205,24 @@ impl Tray for SensorTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ];
+        if let Some(other) = p.other_gpu {
+            let tx = self.tx.clone();
+            let choice = SubMenu {
+                label: "Graphics card".into(),
+                submenu: vec![RadioGroup {
+                    selected: usize::from(p.gpu_nvidia),
+                    select: Box::new(move |_, i| send(&tx, Action::SetGpu(i == 1))),
+                    options: [other, "NVIDIA (may keep it from sleeping)"]
+                        .map(|label| RadioItem { label: label.into(), ..Default::default() })
+                        .into(),
+                }
+                .into()],
+                ..Default::default()
+            };
+            // Under "Show GPU temperature".
+            items.insert(2, choice.into());
+        }
+        items
     }
 }

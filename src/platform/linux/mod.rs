@@ -100,7 +100,7 @@ fn sync_tray(
 ) {
     let i = k.index();
     if app.enabled(k) && trays[i].is_none() {
-        app.set_sensor(k, open_sensor(k));
+        app.set_sensor(k, open_sensor(k, app.settings.gpu_nvidia));
         let changes = app.tick();
         match spawn_tray(app, look, k, tx, no_gpu) {
             Ok(h) => trays[i] = Some(h),
@@ -155,6 +155,17 @@ fn handle_action(
                 sync_tray(app, trays, look, Kind::Gpu, tx, no_gpu);
             }
         }
+        Action::SetGpu(nvidia) => {
+            if nvidia != app.settings.gpu_nvidia {
+                app.settings.gpu_nvidia = nvidia;
+                app.reset_stats(Kind::Gpu);
+                if app.settings.gpu_enabled {
+                    app.set_sensor(Kind::Gpu, open_sensor(Kind::Gpu, nvidia));
+                    app.tick();
+                    apply_changes(app, trays, look, Changes { value: [true; 2], tooltip: [true; 2] });
+                }
+            }
+        }
         Action::SetInterval(s) => app.settings.interval_s = s,
         Action::ToggleAutostart => {
             let want = !autostart::autostart();
@@ -169,14 +180,21 @@ fn handle_action(
     true
 }
 
-/// Opens the sensor of `k`; it is dropped again when the kind is disabled.
-fn open_sensor(k: Kind) -> Option<Box<dyn Sensor>> {
+/// Opens the sensor of `k`; it is dropped again when the kind is disabled. `nvidia` is which card
+/// to try first. NVML is not opened when the other one is there, as it can wake the NVIDIA card.
+fn open_sensor(k: Kind, nvidia: bool) -> Option<Box<dyn Sensor>> {
     let sys = Path::new("/sys");
+    let nvml = || NvmlSensor::open().map(|s| Box::new(s) as Box<dyn Sensor>);
+    let other = || hwmon::find_gpu(sys).map(|s| Box::new(s) as Box<dyn Sensor>);
     match k {
         Kind::Cpu => hwmon::find_cpu(sys).map(|s| Box::new(s) as Box<dyn Sensor>),
-        Kind::Gpu => hwmon::find_gpu(sys)
-            .map(|s| Box::new(s) as Box<dyn Sensor>)
-            .or_else(|| NvmlSensor::open().map(|s| Box::new(s) as Box<dyn Sensor>)),
+        Kind::Gpu => {
+            if nvidia {
+                nvml().or_else(other)
+            } else {
+                other().or_else(nvml)
+            }
+        }
     }
 }
 
@@ -237,7 +255,7 @@ pub fn run() {
     };
     let mut settings = Settings::load();
     // Opened even when the GPU is off, to learn whether it can be turned on.
-    let gpu = open_sensor(Kind::Gpu);
+    let gpu = open_sensor(Kind::Gpu, settings.gpu_nvidia);
     let no_gpu = gpu.is_none().then_some(settings.gpu_enabled);
     if no_gpu.is_some() {
         settings.gpu_enabled = false;
@@ -245,7 +263,7 @@ pub fn run() {
         settings.cpu_enabled = true;
     }
     let gpu = gpu.filter(|_| settings.gpu_enabled);
-    let cpu = settings.cpu_enabled.then(|| open_sensor(Kind::Cpu)).flatten();
+    let cpu = settings.cpu_enabled.then(|| open_sensor(Kind::Cpu, false)).flatten();
     let mut app = App::new(settings, cpu, gpu);
     let mut look = Look { text: DesktopText::load(), sizes: IconSizes::load() };
     let (tx, rx) = channel();

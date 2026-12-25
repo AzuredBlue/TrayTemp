@@ -65,6 +65,8 @@ GPU temperature needs neither the driver nor administrator rights.
 
 TrayTemp uses a StatusNotifierItem tray icon and follows the desktop font and colours. Only icon mode is available; the taskbar text mode is Windows-only. Plasma orders tray icons itself and has no way to move one; TrayTemp's sit on the left, with other applications. Without a GPU temperature sensor (most Intel integrated graphics have none), the GPU icon stays hidden.
 
+On a computer with an NVIDIA card and an AMD or Intel one that has a sensor, TrayTemp shows the latter; "Graphics card" in its menu switches to the NVIDIA card. Reading that one can keep it from sleeping, which on a laptop costs battery.
+
 ## Building
 
 ```

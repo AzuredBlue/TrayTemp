@@ -111,6 +111,26 @@ pub fn find_cpu(sys: &Path) -> Option<HwmonSensor> {
 }
 
 pub fn find_gpu(sys: &Path) -> Option<HwmonSensor> {
+    let (dir, input) = gpu_input(sys)?;
+    let pm = File::open(dir.join("device/power/runtime_status")).ok();
+    let file = File::open(input).ok()?;
+    Some(HwmonSensor { file, pm, find: find_gpu, sys: sys.into() })
+}
+
+/// The maker of the card `find_gpu` reads, when there is also one with NVIDIA's own driver, which
+/// only NVML reads. Nothing here wakes a sleeping card.
+pub fn gpu_beside_nvidia(sys: &Path) -> Option<&'static str> {
+    // The driver's folder has a link per card, named after its PCI address.
+    let mut entries = std::fs::read_dir(sys.join("bus/pci/drivers/nvidia")).ok()?.flatten();
+    if !entries.any(|e| e.file_name().to_string_lossy().contains(':')) {
+        return None;
+    }
+    let (dir, _) = gpu_input(sys)?;
+    Some(if read_trimmed(&dir.join("name"))? == "amdgpu" { "AMD" } else { "Intel" })
+}
+
+/// The folder and the `tempN_input` of the preferred card.
+fn gpu_input(sys: &Path) -> Option<(PathBuf, PathBuf)> {
     let all = hwmons(sys);
     // amdgpu: prefer the card with the most memory, as the discrete one can be the boot GPU
     // (boot_vga == 1) or not.
@@ -120,8 +140,7 @@ pub fn find_gpu(sys: &Path) -> Option<HwmonSensor> {
         let vram = read("mem_info_vram_total").and_then(|v| v.parse::<u64>().ok());
         std::cmp::Reverse((vram, read("boot_vga").as_deref() == Some("0")))
     });
-    let (dir, input) = amd
-        .into_iter()
+    amd.into_iter()
         .find_map(|d| labeled(d, "edge").map(|i| (d.clone(), i)))
         .or_else(|| {
             all.iter()
@@ -132,10 +151,7 @@ pub fn find_gpu(sys: &Path) -> Option<HwmonSensor> {
             all.iter().filter(|(n, _)| n == "nouveau").find_map(|(_, d)| {
                 Some(input_path(d, 1)).filter(|p| p.exists()).map(|i| (d.clone(), i))
             })
-        })?;
-    let pm = File::open(dir.join("device/power/runtime_status")).ok();
-    let file = File::open(input).ok()?;
-    Some(HwmonSensor { file, pm, find: find_gpu, sys: sys.into() })
+        })
 }
 
 #[cfg(test)]
@@ -242,6 +258,21 @@ mod tests {
         s.file = File::open(&t.0).unwrap();
         assert_eq!(s.read(), Reading::Unavailable);
         assert_eq!(s.read(), Reading::Temp(61.25));
+    }
+
+    #[test]
+    fn gpu_choice_needs_two_cards() {
+        let t = Tmp::new();
+        let nvidia = t.0.join("bus/pci/drivers/nvidia");
+        // The driver's folder is there without a card too.
+        put(&nvidia.join("new_id"), "");
+        fake(&t.0, "hwmon1", "amdgpu", &[("temp1_label", "edge\n"), ("temp1_input", "48000\n")]);
+        assert_eq!(gpu_beside_nvidia(&t.0), None);
+        put(&nvidia.join("0000:01:00.0/vendor"), "0x10de\n");
+        assert_eq!(gpu_beside_nvidia(&t.0), Some("AMD"));
+        let t = Tmp::new();
+        put(&t.0.join("bus/pci/drivers/nvidia/0000:01:00.0/vendor"), "0x10de\n");
+        assert_eq!(gpu_beside_nvidia(&t.0), None);
     }
 
     #[test]
