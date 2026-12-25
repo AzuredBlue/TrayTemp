@@ -23,6 +23,8 @@ const MSR_TEMPERATURE_TARGET: u64 = 0x1A2;
 const MSR_PACKAGE_THERM_STATUS: u64 = 0x1B1;
 const SMN_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
 const MUTEX_WAIT_MS: u32 = 50;
+/// Failed reads after which the driver is opened again, and again after as many more.
+const REOPEN_EVERY: u32 = 30;
 
 type OpenFn = unsafe extern "system" fn(*mut HANDLE) -> i32;
 type LoadFn = unsafe extern "system" fn(HANDLE, *const u8, usize) -> i32;
@@ -143,6 +145,9 @@ pub struct PawnIoCpu {
     tjmax_msr: u64,
     /// `Global\Access_PCI` mutex (AMD only; null on Intel).
     pci_mutex: HANDLE,
+    /// Failed reads in a row. An update of PawnIO restarts its driver, and the old handle
+    /// answers nothing from then on.
+    failures: u32,
     // Kept last: must outlive every call through the pointers above.
     _lib: Library,
 }
@@ -201,6 +206,7 @@ impl PawnIoCpu {
             vendor,
             tjmax_msr: 0,
             pci_mutex: null_mut(),
+            failures: 0,
             _lib: lib,
         };
         // From here, dropping `cpu` on an error closes the handles.
@@ -267,13 +273,24 @@ fn temp(t: Option<f32>) -> Reading {
 
 impl Sensor for PawnIoCpu {
     fn read(&mut self) -> Reading {
-        match self.vendor {
+        let reading = match self.vendor {
             Vendor::Intel => match self.call(c"ioctl_read_msr", MSR_PACKAGE_THERM_STATUS) {
                 Ok(v) => temp(intel_package_temp(self.tjmax_msr, v)),
                 Err(_) => Reading::Unavailable,
             },
             Vendor::Amd => self.read_amd(),
             Vendor::Other => Reading::Unavailable,
+        };
+        if reading == Reading::Unavailable {
+            self.failures = self.failures.wrapping_add(1);
+            if self.failures.is_multiple_of(REOPEN_EVERY) {
+                if let Ok(fresh) = PawnIoCpu::open() {
+                    *self = fresh;
+                }
+            }
+        } else {
+            self.failures = 0;
         }
+        reading
     }
 }
