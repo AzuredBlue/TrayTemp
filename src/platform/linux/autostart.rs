@@ -1,10 +1,23 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+/// The path is escaped twice, as the Desktop Entry Specification asks: for the quoted argument,
+/// then its backslashes again as those of any value. A `%` starts a field code.
 pub fn desktop_entry(exe: &Path) -> String {
+    let exe = exe.display().to_string();
+    // Linux adds this to the path of a running exe that was replaced, as by an update.
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+    let mut exec = String::new();
+    for c in exe.chars() {
+        match c {
+            '"' | '`' | '$' => exec.extend(["\\\\", c.encode_utf8(&mut [0; 4])]),
+            '\\' => exec.push_str("\\\\\\\\"),
+            '%' => exec.push_str("%%"),
+            _ => exec.push(c),
+        }
+    }
     format!(
-        "[Desktop Entry]\nType=Application\nName=TrayTemp\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\n",
-        exe.display()
+        "[Desktop Entry]\nType=Application\nName=TrayTemp\nExec=\"{exec}\"\nX-GNOME-Autostart-enabled=true\n"
     )
 }
 
@@ -34,5 +47,23 @@ pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             other => other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_escapes_the_path() {
+        let entry = desktop_entry(Path::new(r#"/a b/50%/$x`"\t"#));
+        assert!(entry.contains("\nExec=\"/a b/50%%/\\\\$x\\\\`\\\\\"\\\\\\\\t\"\n"), "{entry}");
+        assert!(desktop_entry(Path::new("/opt/traytemp")).contains("\nExec=\"/opt/traytemp\"\n"));
+    }
+
+    #[test]
+    fn exec_of_a_replaced_exe() {
+        let entry = desktop_entry(Path::new("/opt/traytemp (deleted)"));
+        assert!(entry.contains("\nExec=\"/opt/traytemp\"\n"), "{entry}");
     }
 }
