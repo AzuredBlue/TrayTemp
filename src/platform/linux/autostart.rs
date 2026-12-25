@@ -34,6 +34,17 @@ fn entry_path() -> std::io::Result<PathBuf> {
     Ok(base.join("autostart").join("traytemp.desktop"))
 }
 
+/// Whether TrayTemp starts on login. Plasma's settings can change it too: they delete the file,
+/// or switch it off with `Hidden`.
+pub fn autostart() -> bool {
+    entry_path().and_then(std::fs::read_to_string).is_ok_and(|entry| starts(&entry))
+}
+
+fn starts(entry: &str) -> bool {
+    let hidden = entry.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "Hidden");
+    !hidden.is_some_and(|(_, v)| v.trim() == "true")
+}
+
 /// Writes or removes `<config dir>/autostart/traytemp.desktop`.
 pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
     let path = entry_path()?;
@@ -65,5 +76,13 @@ mod tests {
     fn exec_of_a_replaced_exe() {
         let entry = desktop_entry(Path::new("/opt/traytemp (deleted)"));
         assert!(entry.contains("\nExec=\"/opt/traytemp\"\n"), "{entry}");
+    }
+
+    #[test]
+    fn plasma_switches_an_entry_off() {
+        let entry = desktop_entry(Path::new("/opt/traytemp"));
+        assert!(starts(&entry));
+        assert!(!starts(&format!("{entry}Hidden=true\n")));
+        assert!(starts(&format!("{entry}Hidden=false\n")));
     }
 }

@@ -157,7 +157,7 @@ fn handle_action(
         }
         Action::SetInterval(s) => app.settings.interval_s = s,
         Action::ToggleAutostart => {
-            let want = !app.settings.autostart;
+            let want = !autostart::autostart();
             match autostart::set_autostart(want) {
                 Ok(()) => app.settings.autostart = want,
                 Err(e) => eprintln!("traytemp: cannot change autostart: {e}"),

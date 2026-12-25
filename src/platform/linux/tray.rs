@@ -3,6 +3,7 @@ use std::sync::mpsc::Sender;
 use ksni::menu::{CheckmarkItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, MenuItem, ToolTip, Tray};
 
+use super::autostart::autostart;
 use crate::render::{render_value, Canvas, OsFont, TextStyle};
 use crate::sensor::Kind;
 use crate::settings::Settings;
@@ -36,7 +37,7 @@ impl Prefs {
             gpu: s.gpu_enabled,
             gpu_found,
             interval_s: s.interval_s,
-            autostart: s.autostart,
+            autostart: autostart(),
         }
     }
 }
@@ -120,6 +121,11 @@ impl Tray for SensorTray {
             description: self.tip_desc.clone(),
             ..Default::default()
         }
+    }
+
+    /// Plasma's settings may have changed it since the menu was last open.
+    fn menu_about_to_show(&mut self) {
+        self.prefs.autostart = autostart();
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
