@@ -9,7 +9,7 @@ Binary sizes are those of the released files.
 | Platform | Binary | Memory | CPU |
 |---|---|---|---|
 | Windows | 306 KB | ~2 MB | ~0 % |
-| Linux (KDE Plasma 6) | 1.7 MB | ~9 MB | ~0 % |
+| Linux (KDE Plasma 6) | 1.7 MB | ~8 MB | ~0 % |
 
 Windows memory is the private working set (Task Manager, Details, "Memory" column); the total working set is larger because it includes pages shared with the system. Linux memory is RSS.
 

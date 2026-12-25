@@ -1,5 +1,6 @@
 mod autostart;
 mod font;
+mod sizes;
 mod tray;
 
 use std::fs::{File, TryLockError};
@@ -13,7 +14,26 @@ use crate::app::{App, Changes};
 use crate::sensor::{hwmon, nvml::NvmlSensor, Kind, Sensor};
 use crate::settings::Settings;
 use font::DesktopText;
+use sizes::IconSizes;
 use tray::{Action, Prefs, SensorTray};
+
+/// What the numbers are drawn with.
+struct Look {
+    text: DesktopText,
+    sizes: IconSizes,
+}
+
+impl Look {
+    fn icons(&mut self, value: Option<i32>) -> Vec<ksni::Icon> {
+        tray::icons(value, &self.sizes.px, self.text.font.as_mut(), self.text.style)
+    }
+
+    /// Rereads the desktop's settings; true if the numbers need redrawing.
+    fn refresh(&mut self) -> bool {
+        let text = self.text.refresh();
+        self.sizes.refresh() || text
+    }
+}
 
 type Trays = [Option<Handle<SensorTray>>; 2];
 
@@ -26,14 +46,14 @@ const KINDS: [Kind; 2] = [Kind::Cpu, Kind::Gpu];
 
 fn spawn_tray(
     app: &App,
-    text: &mut DesktopText,
+    look: &mut Look,
     k: Kind,
     tx: &Sender<Action>,
     no_gpu: NoGpu,
 ) -> Result<Handle<SensorTray>, ksni::Error> {
     let mut tray = SensorTray {
         kind: k,
-        icons: tray::icons(app.shown(k), text.font.as_mut(), text.style),
+        icons: look.icons(app.shown(k)),
         tip_title: String::new(),
         tip_desc: String::new(),
         prefs: Prefs::new(&app.settings, no_gpu.is_none()),
@@ -43,15 +63,14 @@ fn spawn_tray(
     tray.spawn()
 }
 
-fn apply_changes(app: &App, trays: &Trays, text: &mut DesktopText, changes: Changes) {
+fn apply_changes(app: &App, trays: &Trays, look: &mut Look, changes: Changes) {
     for k in KINDS {
         let i = k.index();
         if !(changes.value[i] || changes.tooltip[i]) {
             continue;
         }
         if let Some(h) = &trays[i] {
-            let icons =
-                changes.value[i].then(|| tray::icons(app.shown(k), text.font.as_mut(), text.style));
+            let icons = changes.value[i].then(|| look.icons(app.shown(k)));
             h.update(|t| {
                 if let Some(icons) = icons {
                     t.icons = icons;
@@ -73,7 +92,7 @@ fn sync_prefs(app: &App, trays: &Trays, no_gpu: NoGpu) {
 fn sync_tray(
     app: &mut App,
     trays: &mut Trays,
-    text: &mut DesktopText,
+    look: &mut Look,
     k: Kind,
     tx: &Sender<Action>,
     no_gpu: NoGpu,
@@ -82,7 +101,7 @@ fn sync_tray(
     if app.enabled(k) && trays[i].is_none() {
         app.set_sensor(k, open_sensor(k));
         let changes = app.tick();
-        match spawn_tray(app, text, k, tx, no_gpu) {
+        match spawn_tray(app, look, k, tx, no_gpu) {
             Ok(h) => trays[i] = Some(h),
             Err(e) => {
                 eprintln!("traytemp: cannot show the {} tray icon: {e}", k.label());
@@ -93,7 +112,7 @@ fn sync_tray(
                 app.set_sensor(k, None);
             }
         }
-        apply_changes(app, trays, text, changes);
+        apply_changes(app, trays, look, changes);
     } else if !app.enabled(k) {
         if let Some(h) = trays[i].take() {
             h.shutdown().wait();
@@ -116,7 +135,7 @@ fn save(settings: &Settings, no_gpu: NoGpu) {
 fn handle_action(
     app: &mut App,
     trays: &mut Trays,
-    text: &mut DesktopText,
+    look: &mut Look,
     tx: &Sender<Action>,
     action: Action,
     no_gpu: NoGpu,
@@ -126,13 +145,13 @@ fn handle_action(
         Action::ToggleCpu => {
             if !app.settings.cpu_enabled || app.settings.gpu_enabled {
                 app.settings.cpu_enabled = !app.settings.cpu_enabled;
-                sync_tray(app, trays, text, Kind::Cpu, tx, no_gpu);
+                sync_tray(app, trays, look, Kind::Cpu, tx, no_gpu);
             }
         }
         Action::ToggleGpu => {
             if no_gpu.is_none() && (!app.settings.gpu_enabled || app.settings.cpu_enabled) {
                 app.settings.gpu_enabled = !app.settings.gpu_enabled;
-                sync_tray(app, trays, text, Kind::Gpu, tx, no_gpu);
+                sync_tray(app, trays, look, Kind::Gpu, tx, no_gpu);
             }
         }
         Action::SetInterval(s) => app.settings.interval_s = s,
@@ -182,7 +201,35 @@ fn claim_single_instance() -> Result<Option<File>, ()> {
     }
 }
 
+/// Has every thread allocate from one heap: with so little to allocate, a heap per thread only
+/// wastes memory.
+fn use_one_heap() {
+    #[cfg(target_env = "gnu")]
+    {
+        extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_ARENA_MAX: std::ffi::c_int = -8;
+        // SAFETY: matches malloc.h; called before any other thread starts.
+        unsafe { mallopt(M_ARENA_MAX, 1) };
+    }
+}
+
+/// Gives freed heap memory back to the system, which glibc otherwise keeps. Looking up the font
+/// and fitting the numbers to a new size free over 1 MB.
+fn release_free_memory() {
+    #[cfg(target_env = "gnu")]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: matches malloc.h, and it may be called at any time from any thread.
+        unsafe { malloc_trim(0) };
+    }
+}
+
 pub fn run() {
+    use_one_heap();
     // Held until `run` returns, which is when the process ends.
     let Ok(_instance) = claim_single_instance() else {
         return;
@@ -199,14 +246,14 @@ pub fn run() {
     let gpu = gpu.filter(|_| settings.gpu_enabled);
     let cpu = settings.cpu_enabled.then(|| open_sensor(Kind::Cpu)).flatten();
     let mut app = App::new(settings, cpu, gpu);
-    let mut text = DesktopText::load();
+    let mut look = Look { text: DesktopText::load(), sizes: IconSizes::load() };
     let (tx, rx) = channel();
     let mut trays: Trays = [None, None];
 
     app.tick();
     for k in KINDS {
         if app.enabled(k) {
-            match spawn_tray(&app, &mut text, k, &tx, no_gpu) {
+            match spawn_tray(&app, &mut look, k, &tx, no_gpu) {
                 Ok(h) => trays[k.index()] = Some(h),
                 Err(e) => {
                     eprintln!("traytemp: cannot create the {} tray icon: {e}", k.label());
@@ -219,25 +266,30 @@ pub fn run() {
         }
     }
 
+    release_free_memory();
     let mut last_tick = Instant::now();
     loop {
         let interval = Duration::from_secs(u64::from(app.settings.interval_s));
         let wait = (last_tick + interval).saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
             Ok(action) => {
-                if !handle_action(&mut app, &mut trays, &mut text, &tx, action, no_gpu) {
+                if !handle_action(&mut app, &mut trays, &mut look, &tx, action, no_gpu) {
                     break;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
                 last_tick = Instant::now();
                 let mut changes = app.tick();
-                // A new desktop font or text colour redraws both numbers.
-                if text.refresh() {
+                // A new desktop font, text colour or icon size redraws both numbers.
+                let redraw = look.refresh();
+                if redraw {
                     changes.value = [true, true];
                 }
                 if changes.any() {
-                    apply_changes(&app, &trays, &mut text, changes);
+                    apply_changes(&app, &trays, &mut look, changes);
+                }
+                if redraw {
+                    release_free_memory();
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,

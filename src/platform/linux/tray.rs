@@ -61,11 +61,17 @@ impl SensorTray {
     }
 }
 
-/// The number as pixmaps for the panel: 22 px is its icon size, 44 px the same at 2x scale.
-pub fn icons(value: Option<i32>, mut font: Option<&mut OsFont>, style: TextStyle) -> Vec<Icon> {
-    [22, 32, 44]
-        .map(|size| icon(render_value(value, size, font.as_deref_mut(), style)))
-        .into()
+/// The number as one pixmap per size in `sizes`.
+pub fn icons(
+    value: Option<i32>,
+    sizes: &[u32],
+    mut font: Option<&mut OsFont>,
+    style: TextStyle,
+) -> Vec<Icon> {
+    sizes
+        .iter()
+        .map(|&size| icon(render_value(value, size, font.as_deref_mut(), style)))
+        .collect()
 }
 
 fn icon(canvas: Canvas) -> Icon {

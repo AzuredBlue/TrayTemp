@@ -105,14 +105,14 @@ impl DesktopText {
     }
 }
 
-fn modified(path: &Path) -> Option<SystemTime> {
+pub fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// The places KDE looks for the config file `name`, highest priority first: `$XDG_CONFIG_HOME`
 /// (else `$HOME/.config`), then each of `$XDG_CONFIG_DIRS` (default `/etc/xdg`). Plasma's
 /// session prepends its look-and-feel defaults to the latter.
-fn config_files(name: &str) -> Vec<PathBuf> {
+pub fn config_files(name: &str) -> Vec<PathBuf> {
     search_dirs("XDG_CONFIG_HOME", ".config", "XDG_CONFIG_DIRS", "/etc/xdg")
         .map(|d| d.join(name))
         .collect()
