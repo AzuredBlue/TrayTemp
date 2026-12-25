@@ -1,5 +1,5 @@
 //! Linux CPU/GPU temperatures from sysfs hwmon. Discovery runs once; each
-//! sample is a single `pread` on a cached file descriptor.
+//! sample is a single `pread` on a cached file descriptor. It runs again when that fails.
 
 use super::{Reading, Sensor};
 use std::fs::File;
@@ -10,6 +10,9 @@ pub struct HwmonSensor {
     file: File,
     /// `device/power/runtime_status`, GPUs only.
     pm: Option<File>,
+    /// Finds the sensor again under `sys`: reloading its driver replaces the files.
+    find: fn(&Path) -> Option<HwmonSensor>,
+    sys: PathBuf,
 }
 
 impl Sensor for HwmonSensor {
@@ -24,7 +27,12 @@ impl Sensor for HwmonSensor {
         }
         let n = match self.file.read_at(&mut buf, 0) {
             Ok(n) => n,
-            Err(_) => return Reading::Unavailable,
+            Err(_) => {
+                if let Some(fresh) = (self.find)(&self.sys) {
+                    *self = fresh;
+                }
+                return Reading::Unavailable;
+            }
         };
         match std::str::from_utf8(&buf[..n]).ok().and_then(|s| s.trim().parse::<i64>().ok()) {
             Some(milli) => Reading::Temp(milli as f32 / 1000.0),
@@ -67,19 +75,20 @@ fn first_input(dir: &Path) -> Option<PathBuf> {
     (1..=MAX_TEMP_INDEX).map(|n| input_path(dir, n)).find(|p| p.exists())
 }
 
-fn sensor(input: &Path, pm: Option<File>) -> Option<HwmonSensor> {
-    Some(HwmonSensor { file: File::open(input).ok()?, pm })
-}
-
 fn cpu_input(sys: &Path) -> Option<PathBuf> {
     let all = hwmons(sys);
     let pick = |name: &str, f: &dyn Fn(&Path) -> Option<PathBuf>| {
         all.iter().filter(|(n, _)| n == name).find_map(|(_, d)| f(d))
     };
+    // k10temp labels its sensors only from Zen on.
+    let k10temp =
+        |d: &Path| labeled(d, "Tctl").or_else(|| labeled(d, "Tdie")).or_else(|| first_input(d));
     pick("coretemp", &|d| labeled(d, "Package id 0"))
-        .or_else(|| pick("k10temp", &|d| labeled(d, "Tctl").or_else(|| labeled(d, "Tdie"))))
+        .or_else(|| pick("k10temp", &k10temp))
         .or_else(|| pick("zenpower", &|d| labeled(d, "Tdie").or_else(|| first_input(d))))
         .or_else(|| thermal_pkg(sys))
+        // Intel CPUs before Sandy Bridge only have a sensor per core.
+        .or_else(|| pick("coretemp", &first_input))
 }
 
 fn thermal_pkg(sys: &Path) -> Option<PathBuf> {
@@ -97,19 +106,23 @@ fn thermal_pkg(sys: &Path) -> Option<PathBuf> {
 }
 
 pub fn find_cpu(sys: &Path) -> Option<HwmonSensor> {
-    sensor(&cpu_input(sys)?, None)
+    let file = File::open(cpu_input(sys)?).ok()?;
+    Some(HwmonSensor { file, pm: None, find: find_cpu, sys: sys.into() })
 }
 
 pub fn find_gpu(sys: &Path) -> Option<HwmonSensor> {
     let all = hwmons(sys);
-    // amdgpu: prefer a discrete card (boot_vga == 0) over the boot/integrated one.
-    let amd: Vec<&PathBuf> = all.iter().filter(|(n, _)| n == "amdgpu").map(|(_, d)| d).collect();
-    let discrete = |d: &&&PathBuf| read_trimmed(&d.join("device/boot_vga")).as_deref() == Some("0");
+    // amdgpu: prefer the card with the most memory, as the discrete one can be the boot GPU
+    // (boot_vga == 1) or not.
+    let mut amd: Vec<&PathBuf> = all.iter().filter(|(n, _)| n == "amdgpu").map(|(_, d)| d).collect();
+    amd.sort_by_cached_key(|d| {
+        let read = |file| read_trimmed(&d.join("device").join(file));
+        let vram = read("mem_info_vram_total").and_then(|v| v.parse::<u64>().ok());
+        std::cmp::Reverse((vram, read("boot_vga").as_deref() == Some("0")))
+    });
     let (dir, input) = amd
-        .iter()
-        .filter(|d| discrete(d))
-        .chain(amd.iter().filter(|d| !discrete(d)))
-        .find_map(|d| labeled(d, "edge").map(|i| ((**d).clone(), i)))
+        .into_iter()
+        .find_map(|d| labeled(d, "edge").map(|i| (d.clone(), i)))
         .or_else(|| {
             all.iter()
                 .filter(|(n, _)| n == "xe" || n == "i915")
@@ -121,7 +134,8 @@ pub fn find_gpu(sys: &Path) -> Option<HwmonSensor> {
             })
         })?;
     let pm = File::open(dir.join("device/power/runtime_status")).ok();
-    sensor(&input, pm)
+    let file = File::open(input).ok()?;
+    Some(HwmonSensor { file, pm, find: find_gpu, sys: sys.into() })
 }
 
 #[cfg(test)]
@@ -190,6 +204,44 @@ mod tests {
             ("temp1_label", "edge\n"), ("temp1_input", "66000\n"), ("device/boot_vga", "0\n"),
         ]);
         assert_eq!(find_gpu(&t.0).unwrap().read(), Reading::Temp(66.0));
+    }
+
+    #[test]
+    fn cpu_without_labels() {
+        // k10temp labels nothing before Zen, and coretemp has no package sensor before Sandy
+        // Bridge.
+        let t = Tmp::new();
+        fake(&t.0, "hwmon0", "k10temp", &[("temp1_input", "47000\n")]);
+        assert_eq!(find_cpu(&t.0).unwrap().read(), Reading::Temp(47.0));
+        let t = Tmp::new();
+        fake(&t.0, "hwmon0", "coretemp", &[("temp2_label", "Core 0\n"), ("temp2_input", "51000\n")]);
+        assert_eq!(find_cpu(&t.0).unwrap().read(), Reading::Temp(51.0));
+    }
+
+    #[test]
+    fn gpu_amdgpu_prefers_more_vram_over_boot_vga() {
+        // A desktop whose monitor is on the graphics card: that one is the boot GPU.
+        let t = Tmp::new();
+        fake(&t.0, "hwmon1", "amdgpu", &[
+            ("temp1_label", "edge\n"), ("temp1_input", "30000\n"), ("device/boot_vga", "0\n"),
+            ("device/mem_info_vram_total", "536870912\n"),
+        ]);
+        fake(&t.0, "hwmon2", "amdgpu", &[
+            ("temp1_label", "edge\n"), ("temp1_input", "66000\n"), ("device/boot_vga", "1\n"),
+            ("device/mem_info_vram_total", "17163091968\n"),
+        ]);
+        assert_eq!(find_gpu(&t.0).unwrap().read(), Reading::Temp(66.0));
+    }
+
+    #[test]
+    fn finds_the_sensor_again_after_a_failed_read() {
+        let t = Tmp::new();
+        fake(&t.0, "hwmon0", "k10temp", &[("temp1_label", "Tctl\n"), ("temp1_input", "61250\n")]);
+        let mut s = find_cpu(&t.0).unwrap();
+        // Reading a folder fails, like a file whose driver is gone.
+        s.file = File::open(&t.0).unwrap();
+        assert_eq!(s.read(), Reading::Unavailable);
+        assert_eq!(s.read(), Reading::Temp(61.25));
     }
 
     #[test]
