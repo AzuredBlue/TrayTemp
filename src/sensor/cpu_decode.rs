@@ -14,10 +14,12 @@ pub fn intel_package_temp(msr_1a2: u64, msr_1b1: u64) -> Option<f32> {
     tj_max.checked_sub(readout).map(|t| t as f32)
 }
 
-/// AMD Zen temperature in degrees C from SMN 0x0005_9800 (THM_TCON_CUR_TMP).
+/// AMD Zen temperature in degrees C from SMN 0x0005_9800 (THM_TCON_CUR_TMP). It counts from -49
+/// when the range bit (19) or both TJ_SEL bits (17:16) are set, as in Linux's k10temp.
 pub fn amd_tctl(raw: u32) -> f32 {
+    const TJ_SEL: u32 = 0x30000;
     let t = ((raw >> 21) & 0x7FF) as f32 / 8.0;
-    if raw & 0x80000 != 0 {
+    if raw & 0x80000 != 0 || raw & TJ_SEL == TJ_SEL {
         t - 49.0
     } else {
         t
@@ -43,5 +45,10 @@ mod tests {
     #[test]
     fn amd_range_select() {
         assert_eq!(amd_tctl((832 << 21) | 0x80000), 55.0);
+    }
+    #[test]
+    fn amd_tj_select() {
+        assert_eq!(amd_tctl((832 << 21) | 0x30000), 55.0);
+        assert_eq!(amd_tctl((440 << 21) | 0x10000), 55.0);
     }
 }
