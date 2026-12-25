@@ -60,7 +60,8 @@ fn spawn_tray(
         tx: tx.clone(),
     };
     tray.set_tip(app.tooltip(k));
-    tray.spawn()
+    // At login the desktop's tray may start after TrayTemp; the icon then appears with it.
+    tray.assume_sni_available(true).spawn()
 }
 
 fn apply_changes(app: &App, trays: &Trays, look: &mut Look, changes: Changes) {
