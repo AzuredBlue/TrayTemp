@@ -14,6 +14,8 @@ pub struct Settings {
     pub gpu_enabled: bool,
     /// Linux: read the NVIDIA card rather than the other one, on a computer with both.
     pub gpu_nvidia: bool,
+    /// Show the temperatures with one decimal.
+    pub decimals: bool,
     pub interval_s: u32,
     pub autostart: bool,
     pub all_taskbars: bool,
@@ -27,6 +29,7 @@ impl Default for Settings {
             cpu_enabled: true,
             gpu_enabled: true,
             gpu_nvidia: false,
+            decimals: false,
             interval_s: 2,
             autostart: false,
             all_taskbars: true,
@@ -87,6 +90,7 @@ impl Settings {
                 "cpu_enabled" => s.cpu_enabled = parse_bool(value).unwrap_or(true),
                 "gpu_enabled" => s.gpu_enabled = parse_bool(value).unwrap_or(true),
                 "gpu_nvidia" => s.gpu_nvidia = parse_bool(value).unwrap_or(false),
+                "decimals" => s.decimals = parse_bool(value).unwrap_or(false),
                 "interval_s" => {
                     s.interval_s = value
                         .parse::<u32>()
@@ -119,6 +123,7 @@ impl Settings {
 cpu_enabled={}
 gpu_enabled={}
 gpu_nvidia={}
+decimals={}
 interval_s={}
 autostart={}
 all_taskbars={}
@@ -128,6 +133,7 @@ pawnio_installed_by_traytemp={}
             self.cpu_enabled,
             self.gpu_enabled,
             self.gpu_nvidia,
+            self.decimals,
             self.interval_s,
             self.autostart,
             self.all_taskbars,
@@ -192,6 +198,7 @@ mod tests {
             cpu_enabled: false,
             gpu_enabled: true,
             gpu_nvidia: true,
+            decimals: true,
             interval_s: 5,
             autostart: true,
             all_taskbars: false,

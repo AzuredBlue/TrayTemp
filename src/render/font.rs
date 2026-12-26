@@ -31,3 +31,6 @@ pub const DIGITS_NARROW: [[u8; 7]; 10] = [
 
 /// A dash, drawn twice for "no value". 5x7 grid.
 pub const DASH: [u8; 7] = [0, 0, 0, 0b11111, 0, 0, 0];
+
+/// A decimal point, one column wide.
+pub const POINT: [u8; 7] = [0, 0, 0, 0, 0, 0, 1];

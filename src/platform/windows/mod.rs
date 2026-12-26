@@ -390,6 +390,11 @@ impl State {
             }
             menu::ID_CPU => self.toggle(Kind::Cpu),
             menu::ID_GPU => self.toggle(Kind::Gpu),
+            menu::ID_DECIMALS => {
+                let changes = self.app.toggle_decimals();
+                self.apply(changes);
+                FollowUp::None
+            }
             menu::ID_AUTOSTART => {
                 self.app.settings.autostart = !self.app.settings.autostart;
                 FollowUp::Autostart

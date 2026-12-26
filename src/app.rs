@@ -1,6 +1,6 @@
 use crate::sensor::{valid_temp, Kind, Reading, Sensor};
 use crate::settings::Settings;
-use crate::stats::{Stats, Summary};
+use crate::stats::{Stats, Summary, Temp};
 use crate::tooltip::tooltip;
 
 const KINDS: [Kind; 2] = [Kind::Cpu, Kind::Gpu];
@@ -22,7 +22,8 @@ pub struct App {
     pub settings: Settings,
     sensors: [Option<Box<dyn Sensor>>; 2],
     stats: [Stats; 2],
-    shown: [Option<i32>; 2],
+    /// Last value of each sensor, in °C.
+    last: [Option<f32>; 2],
     summaries: [Option<Summary>; 2],
     tips: [String; 2],
 }
@@ -37,7 +38,7 @@ impl App {
             settings,
             sensors: [cpu, gpu],
             stats: [Stats::default(), Stats::default()],
-            shown: [None, None],
+            last: [None, None],
             summaries: [None, None],
             tips: [tooltip(Kind::Cpu, None), tooltip(Kind::Gpu, None)],
         }
@@ -51,34 +52,49 @@ impl App {
             if !self.enabled(k) {
                 continue;
             }
+            let before = self.shown(k);
             let Some(sensor) = self.sensors[i].as_mut() else {
                 continue;
             };
-            let shown = match sensor.read() {
+            let last = match sensor.read() {
                 Reading::Temp(t) if valid_temp(t) => {
                     self.stats[i].push(t);
-                    Some(t.round() as i32)
+                    Some(t)
                 }
                 Reading::Temp(_) | Reading::Unavailable => None,
-                Reading::Asleep => self.shown[i],
+                Reading::Asleep => self.last[i],
             };
-            if shown != self.shown[i] {
-                self.shown[i] = shown;
-                changes.value[i] = true;
-            }
-            let summary = self.stats[i].summary();
-            if summary != self.summaries[i] {
-                self.summaries[i] = summary;
-                self.tips[i] = tooltip(k, summary);
-                changes.tooltip[i] = true;
-            }
+            self.last[i] = last;
+            changes.value[i] = self.shown(k) != before;
+            changes.tooltip[i] = self.update_tip(k);
         }
         changes
     }
 
+    /// Makes the tooltip anew if a value in it changed; true if so.
+    fn update_tip(&mut self, k: Kind) -> bool {
+        let i = k.index();
+        let summary = self.stats[i].summary(self.settings.decimals);
+        let changed = summary != self.summaries[i];
+        if changed {
+            self.summaries[i] = summary;
+            self.tips[i] = tooltip(k, summary);
+        }
+        changed
+    }
+
+    /// Shows the values with one decimal, or without; no sensor is read.
+    pub fn toggle_decimals(&mut self) -> Changes {
+        self.settings.decimals = !self.settings.decimals;
+        for k in KINDS {
+            self.update_tip(k);
+        }
+        Changes { value: [true; 2], tooltip: [true; 2] }
+    }
+
     /// Value to draw; `None` means "--".
-    pub fn shown(&self, k: Kind) -> Option<i32> {
-        self.shown[k.index()]
+    pub fn shown(&self, k: Kind) -> Option<Temp> {
+        self.last[k.index()].map(|t| Temp::new(t.into(), self.settings.decimals))
     }
 
     pub fn tooltip(&self, k: Kind) -> &str {
@@ -96,7 +112,7 @@ impl App {
     /// value is cleared until the new sensor reads one.
     pub fn set_sensor(&mut self, k: Kind, s: Option<Box<dyn Sensor>>) {
         self.sensors[k.index()] = s;
-        self.shown[k.index()] = None;
+        self.last[k.index()] = None;
     }
 
     /// Starts the statistics over, for a sensor of other hardware.
@@ -162,11 +178,23 @@ mod tests {
     }
 
     #[test]
+    fn decimals_apply_without_a_new_reading() {
+        let mut a = app(vec![Reading::Temp(38.125), Reading::Temp(38.25)], vec![]);
+        a.tick();
+        a.toggle_decimals();
+        assert_eq!(a.shown(Kind::Cpu), Some(Temp::Tenths(381)));
+        assert_eq!(a.tooltip(Kind::Cpu), "CPU: 38.1°C\nMin: 38.1°C\nMax: 38.1°C\nAvg: 38.1°C");
+        assert!(a.tick().value[0]);
+        a.toggle_decimals();
+        assert_eq!(a.shown(Kind::Cpu), Some(Temp::Whole(38)));
+    }
+
+    #[test]
     fn asleep_keeps_last() {
         let mut a = app(vec![], vec![Reading::Temp(45.0), Reading::Asleep]);
         a.tick();
         let c = a.tick();
-        assert_eq!(a.shown(Kind::Gpu), Some(45));
+        assert_eq!(a.shown(Kind::Gpu), Some(Temp::Whole(45)));
         assert!(!c.value[1]);
     }
 

@@ -13,6 +13,7 @@ use ksni::blocking::{Handle, TrayMethods};
 use crate::app::{App, Changes};
 use crate::sensor::{hwmon, nvml::NvmlSensor, Kind, Sensor};
 use crate::settings::Settings;
+use crate::stats::Temp;
 use font::DesktopText;
 use sizes::IconSizes;
 use tray::{Action, Prefs, SensorTray};
@@ -24,7 +25,7 @@ struct Look {
 }
 
 impl Look {
-    fn icons(&mut self, value: Option<i32>) -> Vec<ksni::Icon> {
+    fn icons(&mut self, value: Option<Temp>) -> Vec<ksni::Icon> {
         tray::icons(value, &self.sizes.px, self.text.font.as_mut(), self.text.style)
     }
 
@@ -165,6 +166,10 @@ fn handle_action(
                     apply_changes(app, trays, look, Changes { value: [true; 2], tooltip: [true; 2] });
                 }
             }
+        }
+        Action::ToggleDecimals => {
+            let changes = app.toggle_decimals();
+            apply_changes(app, trays, look, changes);
         }
         Action::SetInterval(s) => app.settings.interval_s = s,
         Action::ToggleAutostart => {

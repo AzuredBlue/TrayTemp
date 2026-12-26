@@ -19,6 +19,7 @@ pub const ID_GPU: u32 = 111;
 pub const ID_INTERVAL_BASE: u32 = 120;
 pub const ID_AUTOSTART: u32 = 130;
 pub const ID_ALL_TASKBARS: u32 = 131;
+pub const ID_DECIMALS: u32 = 132;
 pub const ID_RETRY_DRIVER: u32 = 140;
 pub const ID_EXIT: u32 = 199;
 
@@ -93,6 +94,7 @@ pub fn show(
         item(menu, gpu, ID_GPU, w!("Show GPU temperature"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
+        item(menu, flag(s.decimals, MF_CHECKED), ID_DECIMALS, w!("Show decimals"));
         let refresh = CreatePopupMenu();
         for (i, &label) in INTERVAL_LABELS.iter().enumerate() {
             item(refresh, 0, ID_INTERVAL_BASE + i as u32, label);

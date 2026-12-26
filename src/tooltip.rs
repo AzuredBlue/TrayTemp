@@ -17,10 +17,16 @@ pub fn tooltip(kind: Kind, s: Option<Summary>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stats::Temp;
 
     #[test]
     fn full() {
-        let s = Summary { cur: 54, min: 41, max: 78, avg: 52 };
+        let s = Summary {
+            cur: Temp::Whole(54),
+            min: Temp::Whole(41),
+            max: Temp::Whole(78),
+            avg: Temp::Whole(52),
+        };
         assert_eq!(tooltip(Kind::Cpu, Some(s)), "CPU: 54°C\nMin: 41°C\nMax: 78°C\nAvg: 52°C");
     }
 

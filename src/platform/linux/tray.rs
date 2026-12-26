@@ -8,6 +8,7 @@ use super::autostart::autostart;
 use crate::render::{render_value, Canvas, OsFont, TextStyle};
 use crate::sensor::{hwmon, Kind};
 use crate::settings::Settings;
+use crate::stats::Temp;
 
 pub const INTERVALS: [u32; 4] = [1, 2, 5, 10];
 
@@ -17,6 +18,7 @@ pub enum Action {
     ToggleGpu,
     /// Whether to read the NVIDIA card rather than the other one.
     SetGpu(bool),
+    ToggleDecimals,
     SetInterval(u32),
     ToggleAutostart,
     Exit,
@@ -32,6 +34,7 @@ pub struct Prefs {
     /// The maker of the card that is not NVIDIA's, when there is a choice between the two.
     pub other_gpu: Option<&'static str>,
     pub gpu_nvidia: bool,
+    pub decimals: bool,
     pub interval_s: u32,
     pub autostart: bool,
 }
@@ -44,6 +47,7 @@ impl Prefs {
             gpu_found,
             other_gpu: hwmon::gpu_beside_nvidia(Path::new("/sys")),
             gpu_nvidia: s.gpu_nvidia,
+            decimals: s.decimals,
             interval_s: s.interval_s,
             autostart: autostart(),
         }
@@ -72,7 +76,7 @@ impl SensorTray {
 
 /// The number as one pixmap per size in `sizes`.
 pub fn icons(
-    value: Option<i32>,
+    value: Option<Temp>,
     sizes: &[u32],
     mut font: Option<&mut OsFont>,
     style: TextStyle,
@@ -141,6 +145,7 @@ impl Tray for SensorTray {
         let only_one = p.cpu != p.gpu;
         let cpu_tx = self.tx.clone();
         let gpu_tx = self.tx.clone();
+        let decimals_tx = self.tx.clone();
         let radio_tx = self.tx.clone();
         let autostart_tx = self.tx.clone();
         let exit_tx = self.tx.clone();
@@ -167,6 +172,13 @@ impl Tray for SensorTray {
             }
             .into(),
             MenuItem::Separator,
+            CheckmarkItem {
+                label: "Show decimals".into(),
+                checked: p.decimals,
+                activate: Box::new(move |_| send(&decimals_tx, Action::ToggleDecimals)),
+                ..Default::default()
+            }
+            .into(),
             SubMenu {
                 label: "Refresh".into(),
                 submenu: vec![RadioGroup {

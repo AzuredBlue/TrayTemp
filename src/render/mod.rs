@@ -1,6 +1,7 @@
 //! Icon renderer shared by every platform. Platform-neutral core.
 
 use crate::sensor::Kind;
+use crate::stats::Temp;
 
 mod font;
 mod glyphs;
@@ -60,11 +61,11 @@ pub trait TextRasterizer {
     fn rasterize(&mut self, text: &str, px: u32) -> Option<AlphaMask>;
 }
 
-/// An OS font and the pixel size fitted per box and digit count, so the size is searched once
+/// An OS font and the pixel size fitted per box and number length, so the size is searched once
 /// and stays the same while the number changes. Make a new one when the font changes.
 pub struct OsFont {
     raster: Box<dyn TextRasterizer>,
-    /// (box width, box height, digit count, px); px 0 means use the bitmap font.
+    /// (box width, box height, number length, px); px 0 means use the bitmap font.
     fits: Vec<(u32, u32, usize, u32)>,
     /// Largest em height in an icon, as a fraction of the icon's size.
     max_em: f32,
@@ -80,24 +81,27 @@ impl OsFont {
         OsFont { max_em, ..self }
     }
 
-    /// Largest px at which every `digits`-digit number fits in `max_w` x `max_h`.
+    /// Largest px at which every number of `len` characters fits in `max_w` x `max_h`: whole up
+    /// to 3, and two digits with a decimal (`38.1`) at `DECIMAL_LEN`.
     /// None if the digits would be shorter than the bitmap font's.
-    fn fit(&mut self, digits: usize, max_w: u32, max_h: u32) -> Option<u32> {
-        if let Some(&(.., px)) = self.fits.iter().find(|f| (f.0, f.1, f.2) == (max_w, max_h, digits)) {
+    fn fit(&mut self, len: usize, max_w: u32, max_h: u32) -> Option<u32> {
+        if let Some(&(.., px)) = self.fits.iter().find(|f| (f.0, f.1, f.2) == (max_w, max_h, len)) {
             return (px > 0).then_some(px);
         }
         // UI fonts give every digit the same advance, so a number's ink runs from its first
         // digit's left edge to its last digit's right edge: trying each first/last pair, with
         // zeros between, covers every number of that length.
-        let step = 10u32.pow(digits as u32 - 1);
-        let firsts = if digits > 1 { 10 } else { 1 };
+        let sample = |a: u32, b: u32| match len {
+            DECIMAL_LEN => format!("{a}0.{b}"),
+            _ => format!("{a}{b:0rest$}", rest = len - 1),
+        };
         // Digits are well under an em tall, so the search starts above any size that fits.
         let mut px = 2 * max_h;
         let mut ink_h = 0;
         'search: while px > 0 {
             ink_h = 0;
-            for v in (0..firsts).flat_map(|a| (0..10).map(move |b| a * step + b)) {
-                let m = self.raster.rasterize(&format!("{v:0digits$}"), px)?;
+            for (a, b) in (0..10).flat_map(|a| (0..10).map(move |b| (a, b))) {
+                let m = icon_text(self.raster.as_mut(), &sample(a, b), px)?;
                 if m.w > max_w || m.h > max_h {
                     px -= 1;
                     continue 'search;
@@ -107,12 +111,26 @@ impl OsFont {
             break;
         }
         // Smaller digits read worse than the bitmap ones (three digits in a 16 px icon).
-        if ink_h < font::DIGITS[0].len() as u32 {
+        // So does a decimal too small to be more than a smudge.
+        let smudged = len == DECIMAL_LEN && tenths_px(px) < MIN_TENTHS_PX;
+        if ink_h < font::DIGITS[0].len() as u32 || smudged {
             px = 0;
         }
-        self.fits.push((max_w, max_h, digits, px));
+        self.fits.push((max_w, max_h, len, px));
         (px > 0).then_some(px)
     }
+}
+
+/// Length of a two-digit number with a decimal.
+const DECIMAL_LEN: usize = 4;
+
+/// Em height of an icon's decimal, as a fraction of the whole number's.
+const TENTHS_EM: f32 = 0.65;
+/// Smallest readable em height of the decimal.
+const MIN_TENTHS_PX: u32 = 8;
+
+fn tenths_px(px: u32) -> u32 {
+    (px as f32 * TENTHS_EM).round() as u32
 }
 
 /// Coverage before the outline is added.
@@ -206,97 +224,94 @@ fn widen(rows: &[u8]) -> [u32; 7] {
     out
 }
 
-/// One digit-row text item.
-enum Item {
-    Digit(usize, bool), // digit, narrow
-    Dash,
+/// The bitmap and width in cells of a character of `number_text`.
+fn bitmap_char(c: char, narrow: bool) -> ([u32; 7], u32) {
+    match c.to_digit(10) {
+        Some(d) if narrow => (widen(&font::DIGITS_NARROW[d as usize]), 3),
+        Some(d) => (widen(&font::DIGITS[d as usize]), 5),
+        None if c == '.' => (widen(&font::POINT), 1),
+        None => (widen(&font::DASH), 5),
+    }
 }
 
-/// Draw digits (or dashes) left to right with a `scale`-px gap, top-left at (x, y).
-/// Returns the x just past the last item.
-fn draw_number(m: &mut Mask, value: Option<i32>, x: i32, y: i32, scale: u32, condense: bool) -> i32 {
-    let mut items = [Item::Dash, Item::Dash, Item::Dash];
-    let n = match value {
-        None => 2,
-        Some(v) => {
-            let v = v.clamp(0, 999) as usize;
-            let (len, narrow) = if v >= 100 { (3, condense) } else if v >= 10 { (2, false) } else { (1, false) };
-            let mut rest = v;
-            for i in (0..len).rev() {
-                items[i] = Item::Digit(rest % 10, narrow);
-                rest /= 10;
-            }
-            len
-        }
-    };
+/// Draw a number's text left to right with a `scale`-px gap, top-left at (x, y).
+/// Returns the x just past the last character.
+fn draw_number(m: &mut Mask, text: &str, x: i32, y: i32, scale: u32, narrow: bool) -> i32 {
     let mut cx = x;
-    for (i, item) in items[..n].iter().enumerate() {
+    for (i, c) in text.chars().enumerate() {
         if i > 0 {
             cx += scale as i32;
         }
-        let w = match item {
-            Item::Digit(d, true) => {
-                m.blit(&widen(&font::DIGITS_NARROW[*d]), 3, cx, y, scale);
-                3
-            }
-            Item::Digit(d, false) => {
-                m.blit(&widen(&font::DIGITS[*d]), 5, cx, y, scale);
-                5
-            }
-            Item::Dash => {
-                m.blit(&widen(&font::DASH), 5, cx, y, scale);
-                5
-            }
-        };
+        let (rows, w) = bitmap_char(c, narrow);
+        m.blit(&rows, w, cx, y, scale);
         cx += (w * scale) as i32;
     }
     cx
 }
 
-/// Width in digit-grid cells of the number as drawn by `draw_number` (unscaled, gaps included).
-fn number_cells(value: Option<i32>, condense: bool) -> u32 {
-    match value {
-        None => 11,
-        Some(v) if v >= 100 => if condense { 11 } else { 17 },
-        Some(v) if v >= 10 => 11,
-        Some(_) => 5,
-    }
+/// Width in digit-grid cells of the text as drawn by `draw_number` (unscaled, gaps included).
+fn number_cells(text: &str, narrow: bool) -> u32 {
+    text.chars().map(|c| bitmap_char(c, narrow).1 + 1).sum::<u32>().saturating_sub(1)
 }
 
 /// Square icon showing the temperature number (`--` for no value) in the given style.
-/// Uses the OS font when there is one, else the bitmap font.
-pub fn render_value(value: Option<i32>, size: u32, font: Option<&mut OsFont>, style: TextStyle) -> Canvas {
+/// Uses the OS font when there is one, else the bitmap font. From 100 on the decimal is left out,
+/// as five characters are too small to read.
+pub fn render_value(value: Option<Temp>, size: u32, font: Option<&mut OsFont>, style: TextStyle) -> Canvas {
+    let value = match value {
+        Some(Temp::Tenths(v)) if v >= 1000 => Some(Temp::new(f64::from(v) / 10.0, false)),
+        v => v,
+    };
+    let text = number_text(value);
+    let decimal = matches!(value, Some(Temp::Tenths(_)));
     let mut m = Mask::new(size, size);
     // Without an outline the text may use the whole icon.
     let room = if style.outline { size.saturating_sub(2) } else { size };
-    if let Some(t) = font.and_then(|f| os_number(f, value, size, room)) {
+    if let Some(t) = font.and_then(|f| os_number(f, &text, decimal, size, room)) {
         m.draw(&t, (size as i32 - t.w as i32) / 2, (size as i32 - t.h as i32) / 2);
     } else {
-        // Largest scale whose digit block (11 x 7 cells plus the 1-px outline) fits.
-        let s = (size.saturating_sub(2) / 11).min(size.saturating_sub(2) / 7).max(1);
-        let w = number_cells(value, true) * s;
+        // Three digits are condensed, with a decimal or without.
+        let narrow = decimal || text.len() > 2;
+        // Largest scale whose digit block (11 x 7 cells, 13 x 7 with a decimal, plus the 1-px
+        // outline) fits.
+        let s = (size.saturating_sub(2) / if decimal { 13 } else { 11 }).min(size.saturating_sub(2) / 7).max(1);
+        let w = number_cells(&text, narrow) * s;
         let x = (size as i32 - w as i32) / 2;
         let y = (size as i32 - (7 * s) as i32) / 2;
-        draw_number(&mut m, value, x, y, s, true);
+        draw_number(&mut m, &text, x, y, s, narrow);
     }
     m.into_canvas(style)
 }
 
-fn number_text(value: Option<i32>) -> String {
+fn number_text(value: Option<Temp>) -> String {
     match value {
-        Some(v) => v.clamp(0, 999).to_string(),
+        Some(v) => v.to_string(),
         None => "--".to_string(),
     }
 }
 
-/// The number (`--` for no value) in the OS font, at the largest size, up to the font's limit for
+/// The number's `text` in the OS font, at the largest size, up to the font's limit for
 /// a `size` px icon, where every value with as many digits fits a `room` x `room` square.
-fn os_number(f: &mut OsFont, value: Option<i32>, size: u32, room: u32) -> Option<AlphaMask> {
-    let text = number_text(value);
+fn os_number(f: &mut OsFont, text: &str, decimal: bool, size: u32, room: u32) -> Option<AlphaMask> {
     // One digit uses the two-digit size, so the number doesn't jump in size.
-    let px = f.fit(text.len().max(2), room, room)?;
+    let px = f.fit(if decimal { DECIMAL_LEN } else { text.len().max(2) }, room, room)?;
     let px = px.min((f.max_em * size as f32).round() as u32).max(1);
-    f.raster.rasterize(&text, px)
+    icon_text(f.raster.as_mut(), text, px)
+}
+
+/// `text` at `px`, with a decimal and its point smaller, on the same baseline: at one size, the
+/// whole number would shrink too much to fit an icon.
+fn icon_text(raster: &mut dyn TextRasterizer, text: &str, px: u32) -> Option<AlphaMask> {
+    let Some(point) = text.find('.') else {
+        return raster.rasterize(text, px);
+    };
+    let whole = raster.rasterize(&text[..point], px)?;
+    let tenths = raster.rasterize(&text[point..], tenths_px(px))?;
+    let (w, h) = (whole.w + 1 + tenths.w, whole.h.max(tenths.h));
+    let mut m = Mask::new(w, h);
+    m.draw(&whole, 0, (h - whole.h) as i32);
+    m.draw(&tenths, whole.w as i32 + 1, (h - tenths.h) as i32);
+    Some(AlphaMask { w, h, a: m.a })
 }
 
 fn widen16(src: &[u16; 16]) -> [u32; 16] {
@@ -331,7 +346,7 @@ pub fn render_glyph(kind: Kind, size: u32) -> Canvas {
 }
 
 /// The strip's `54` (`--` without a value) in the OS font at `px`.
-fn os_label(f: &mut OsFont, value: Option<i32>, px: u32) -> Option<AlphaMask> {
+fn os_label(f: &mut OsFont, value: Option<Temp>, px: u32) -> Option<AlphaMask> {
     f.raster.rasterize(&number_text(value), px)
 }
 
@@ -355,14 +370,14 @@ pub fn strip_pad(px: u32) -> u32 {
 /// `font` draws the labels; without it the bitmap digits are used. The sensor icons are always
 /// the bitmap glyphs: they stay pixel-sharp, where an icon font's thin strokes blur.
 pub fn render_text_strip(
-    cpu: Option<Option<i32>>,
-    gpu: Option<Option<i32>>,
+    cpu: Option<Option<Temp>>,
+    gpu: Option<Option<Temp>>,
     px: u32,
     height: u32,
     mut font: Option<&mut OsFont>,
     style: TextStyle,
 ) -> Strip {
-    let groups: [(Kind, Option<Option<i32>>); 2] = [(Kind::Cpu, cpu), (Kind::Gpu, gpu)];
+    let groups: [(Kind, Option<Option<Temp>>); 2] = [(Kind::Cpu, cpu), (Kind::Gpu, gpu)];
     let labels = groups.map(|(_, v)| os_label(font.as_deref_mut()?, v?, px));
     // Bitmap glyphs, and the bitmap digits' fallback scale.
     let s = (px * 2 / 3 / 7).max(1);
@@ -385,7 +400,7 @@ pub fn render_text_strip(
         count += 1;
         width += 2 * pad;
         width += glyph_w + gap;
-        width += labels[i].as_ref().map_or(number_cells(*v, false) * s, |t| t.w);
+        width += labels[i].as_ref().map_or(number_cells(&number_text(*v), false) * s, |t| t.w);
     }
     let mut spans = [None; 2];
     if count == 0 {
@@ -412,7 +427,7 @@ pub fn render_text_strip(
             x += t.w as i32;
         } else {
             let ty = (height as i32 - (7 * s) as i32) / 2;
-            x = draw_number(&mut m, *v, x, ty, s, false);
+            x = draw_number(&mut m, &number_text(*v), x, ty, s, false);
         }
         x += pad as i32;
         spans[i] = Some((start as u32, x as u32));
@@ -470,12 +485,20 @@ mod tests {
 
     #[test]
     fn three_digits_fit() {
-        let c = render_value(Some(100), 16, None, OUTLINED);
+        let c = render_value(Some(Temp::Whole(100)), 16, None, OUTLINED);
         // no white pixel in the outermost column on either side => not clipped
         for y in 0..16 {
             assert_ne!(c.px[(y * 16) as usize], 0xFFFFFFFF);
             assert_ne!(c.px[(y * 16 + 15) as usize], 0xFFFFFFFF);
         }
+    }
+
+    #[test]
+    fn bitmap_decimals_fit() {
+        let c = render_value(Some(Temp::Tenths(888)), 16, None, OUTLINED);
+        let inked = |x: usize| (0..16).any(|y| c.px[y * 16 + x] & 0xFF_FFFF != 0);
+        assert!(!inked(0) && !inked(15), "no room for the outline");
+        assert_eq!((1..15).filter(|&x| inked(x)).count(), 10, "three 3-px digits and a point");
     }
 
     /// Solid boxes, 7/10 px tall: '1' is px/5 wide, other digits 2/5 px.
@@ -503,16 +526,30 @@ mod tests {
             (0..16).filter(|&y| (0..16).any(|x| white(x, y))).count()
         };
         // px 19 is the largest at which "00".."99" fit in 14 x 14; its digits are 13 tall.
-        assert_eq!(ink_h(54), 13);
-        assert_eq!(ink_h(11), 13);
-        assert_eq!(ink_h(100), 8);
+        assert_eq!(ink_h(Temp::Whole(54)), 13);
+        assert_eq!(ink_h(Temp::Whole(11)), 13);
+        assert_eq!(ink_h(Temp::Whole(100)), 8);
+        // Without its decimal.
+        assert_eq!(ink_h(Temp::Tenths(1004)), 8);
+    }
+
+    #[test]
+    fn small_decimal_leaves_the_whole_number_larger() {
+        let mut font = BoxFont;
+        let mut fitted = OsFont::new(Box::new(BoxFont));
+        let px = fitted.fit(DECIMAL_LEN, 22, 22).unwrap();
+        let m = icon_text(&mut font, "88.8", px).unwrap();
+        assert!(m.w <= 22 && m.h <= 22);
+        assert!(font.rasterize("88.8", px).unwrap().w > 22, "no larger than at one size");
+        assert_eq!(fitted.fit(DECIMAL_LEN, 14, 14), None, "smudged decimal");
     }
 
     #[test]
     fn strip_spans_cover_the_drawn_segments() {
         let mut font = OsFont::new(Box::new(BoxFont));
         let style = TextStyle { fill: 0xFF_FFFF, outline: false };
-        for (cpu, gpu) in [(Some(Some(5)), Some(Some(54))), (Some(Some(100)), Some(None)), (None, Some(Some(61)))] {
+        let temp = |v: Option<Option<i32>>| v.map(|v| v.map(Temp::Whole));
+        for (cpu, gpu) in [(Some(Some(5)), Some(Some(54))), (Some(Some(100)), Some(None)), (None, Some(Some(61)))].map(|(c, g)| (temp(c), temp(g))) {
             let strip = render_text_strip(cpu, gpu, 12, 20, Some(&mut font), style);
             let c = &strip.canvas;
             assert_eq!(strip.spans[0].is_some(), cpu.is_some());
